@@ -1,0 +1,35 @@
+# Локальные настройки и данные служб
+.env
+.env.*
+!.env.example
+compose.override.yaml
+compose.override.yml
+.bsl-prototype
+private/
+data/
+workspaces/
+backups/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.pem
+*.key
+*.pfx
+*.ppk
+
+# Сборки, дистрибутив BSL LS и временные файлы
+/.work/
+/dist/
+/src/vendor/
+/src/hub/bsl-sync-hub
+*.exe
+*.test
+*.tar.gz
+*.zip
+*.log
+__pycache__/
+*.py[cod]

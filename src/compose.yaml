@@ -1,0 +1,53 @@
+name: bsl-sync
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: {max-size: "5m", max-file: "2"}
+services:
+  bsl:
+    <<: *defaults
+    image: debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+    user: "65532:65532"
+    read_only: true
+    mem_limit: 1536m
+    cpus: 1.5
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    environment:
+      LANG: C.UTF-8
+      JAVA_TOOL_OPTIONS: -Xmx832m -XX:ActiveProcessorCount=2 -Duser.home=/tmp
+    volumes:
+      - ${BSL_DISTRIBUTION:-./vendor/bsl-language-server}:/opt/bsl:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces:ro
+    entrypoint: ["/opt/bsl/bin/bsl-language-server"]
+    command: ["websocket", "--mcp", "--server.port=8080"]
+    networks: [analysis]
+  hub:
+    <<: *defaults
+    image: ${BSL_HUB_IMAGE:-bsl-sync-hub:0.2.0}
+    build: ./hub
+    user: "65532:65532"
+    read_only: true
+    mem_limit: 96m
+    depends_on: [bsl]
+    environment:
+      RESOURCE: ${BSL_ORIGIN:-https://myvpn.mytunnel.org}/bsl/mcp
+      ISSUER: ${BSL_ORIGIN:-https://myvpn.mytunnel.org}/bsl/auth/orgs/bsl
+      JWKS: http://casdoor:8000/.well-known/jwks
+      USERINFO: http://casdoor:8000/api/userinfo
+      BSL_ENDPOINT: http://bsl:8080/mcp
+      CASDOOR_DIRECTORY_API: http://casdoor:8000/api
+      WORKSPACE_ROOT: /workspaces
+    volumes:
+      - ./private/directory.json:/run/bsl-directory.json:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces
+    ports: ["127.0.0.1:${BSL_HUB_PORT:-18550}:8080"]
+    networks: [analysis, auth]
+networks:
+  analysis:
+    internal: true
+  auth:
+    name: casdoor-auth
+    external: true

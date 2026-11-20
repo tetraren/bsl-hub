@@ -1,0 +1,9 @@
+.git
+.env*
+private/
+dist/
+.work/
+bsl-sync-hub
+*.exe
+*.test
+*.log

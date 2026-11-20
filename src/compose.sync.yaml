@@ -1,0 +1,14 @@
+# Applied together with compose.yaml on the sync-enabled Hub.
+services:
+  hub:
+    image: "${BSL_SYNC_HUB_IMAGE:-bsl-sync-hub:0.3.4}"
+    environment:
+      SYNC_CLIENT_ID: "${BSL_SYNC_CLIENT_ID:?register the dedicated public Casdoor client}"
+      SYNC_RESOURCE: "${BSL_ORIGIN:-https://myvpn.mytunnel.org}/sync"
+      SYNC_STATE_ROOT: /sync-state
+    volumes:
+      - type: bind
+        source: "${BSL_SYNC_STATE_DIR:-/opt/bsl/hub/data/sync}"
+        target: /sync-state
+        bind:
+          create_host_path: false
