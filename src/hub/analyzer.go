@@ -44,6 +44,7 @@ type symbolList struct {
 }
 
 type analyzer struct {
+	budget    *memoryGate
 	endpoint  string
 	client    *http.Client
 	exclusive chan struct{}
@@ -219,7 +220,7 @@ func (a *analyzer) symbols(ctx context.Context, folder, project, absoluteFile, r
 		if err := a.acquire(ctx); err != nil {
 			return result, err
 		}
-		err := registerWorkspace(ctx, session, folder, project)
+		err := a.registerForRead(ctx, session, folder, project)
 		<-a.exclusive
 		if err != nil {
 			return result, err
@@ -246,6 +247,32 @@ func (a *analyzer) symbols(ctx context.Context, folder, project, absoluteFile, r
 	}
 	visit(tree.Symbols, 0)
 	return result, nil
+}
+
+// Legacy administrator-provisioned projects have no Sync worker. Use the
+// same admission policy inside the shared registration slot on their first read.
+func (a *analyzer) registerForRead(ctx context.Context, session *mcp.ClientSession, folder, project string) error {
+	if a.budget != nil {
+		folders, err := workspaceFolders(ctx, session)
+		if err != nil {
+			return err
+		}
+		if folders[folder] != "" {
+			return nil
+		}
+		cost, err := sizeIndex(ctx, folder, nil)
+		if err != nil {
+			return err
+		}
+		sample, err := a.budget.read()
+		if err != nil {
+			return errors.New(budgetMessage("metrics_unavailable"))
+		}
+		if reason := sample.decision(cost); reason != "" {
+			return errors.New(budgetMessage(reason))
+		}
+	}
+	return registerWorkspace(ctx, session, folder, project)
 }
 
 // Use the analyzer's actual list, including projects surviving a Hub restart.

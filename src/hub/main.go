@@ -74,6 +74,7 @@ func main() {
 	if syncAPI != nil {
 		defer syncAPI.store.state.Close()
 		tools.index = syncAPI.index
+		bsl.budget = syncAPI.index.budget
 		go func() {
 			defer close(indexStopped)
 			syncAPI.index.run(stop)

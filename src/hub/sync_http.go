@@ -48,6 +48,11 @@ func registerSync(ctx context.Context, mux *http.ServeMux, store *workspaces, di
 	auth := newGuard(ctx, clientID, issuer, base, organization, syncScope)
 	auth.strictAudience = clientID
 	index := newSyncIndexer(files, dir.analyzer, &dir.jobs)
+	index.budget, err = configuredMemoryGate()
+	if err != nil {
+		state.Close()
+		return nil, err
+	}
 	api := &syncAPI{store: files, auth: auth, dir: dir, index: index, upload: make(chan struct{}, 4)}
 	dir.syncIndex = index
 	api.routes(mux, base.Path)

@@ -145,6 +145,8 @@ func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey) error {
 	}
 	i.mu.Lock()
 	delete(i.progress, k)
+	delete(i.resident, k)
+	delete(i.demand, k)
 	i.mu.Unlock()
 	return nil
 }

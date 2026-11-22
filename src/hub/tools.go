@@ -37,6 +37,26 @@ func (t *toolsForWorkspace) lockReadable(owner, project string, requireIndex boo
 		unlock()
 		return nil, state, errDeleting
 	}
+	if err == nil && requireIndex && t.index.budget != nil && state.Revision > 0 {
+		status := t.index.status(k, state).IndexState
+		if status == "evicted" {
+			t.index.requestEvicted(k)
+		}
+		if message := budgetMessage(status); message != "" {
+			unlock()
+			return nil, state, errors.New(message)
+		}
+		if status == "ready" {
+			sample, err := t.index.budget.read()
+			if err != nil || sample.Generation != state.IndexGeneration {
+				unlock()
+				return nil, state, errors.New("waiting for confirmation of the current analyzer index")
+			}
+		}
+		t.index.touch(k)
+		release := unlock
+		unlock = func() { t.index.touch(k); release() }
+	}
 	if err == nil && !state.Applying && len(state.Pending) == 0 &&
 		(!requireIndex || state.Revision == 0 || t.index.status(k, state).IndexState == "ready") {
 		return unlock, state, nil

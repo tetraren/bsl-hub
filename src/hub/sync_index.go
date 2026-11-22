@@ -13,18 +13,25 @@ import (
 const bulkQuietTime = 10 * time.Second
 
 type indexProgress struct {
-	revision int64
-	state    string
-	failures int
-	retryAt  time.Time
+	size         indexCost
+	costRevision int64
+	cost         indexCost
+	revision     int64
+	state        string
+	failures     int
+	retryAt      time.Time
 }
 
 type syncIndexer struct {
-	store    *syncStore
-	analyzer *analyzer
-	jobs     *runningJobs
-	wakeup   chan struct{}
-	nextWake time.Time // owned by the reconciliation goroutine
+	budget       *memoryGate
+	resident     map[syncKey]time.Time
+	demand       map[syncKey]bool
+	nextEviction time.Time // owned by the single build worker
+	store        *syncStore
+	analyzer     *analyzer
+	jobs         *runningJobs
+	wakeup       chan struct{}
+	nextWake     time.Time // owned by the reconciliation goroutine
 
 	mu       sync.RWMutex
 	active   map[string]bool
@@ -32,7 +39,7 @@ type syncIndexer struct {
 }
 
 func newSyncIndexer(store *syncStore, analyzer *analyzer, jobs *runningJobs) *syncIndexer {
-	return &syncIndexer{store: store, analyzer: analyzer, jobs: jobs,
+	return &syncIndexer{store: store, analyzer: analyzer, jobs: jobs, resident: make(map[syncKey]time.Time), demand: make(map[syncKey]bool),
 		wakeup: make(chan struct{}, 1), progress: make(map[syncKey]indexProgress)}
 }
 
@@ -49,6 +56,8 @@ func (i *syncIndexer) setActive(active map[string]bool) {
 	for k := range i.progress {
 		if !active[k.owner] {
 			delete(i.progress, k)
+			delete(i.resident, k)
+			delete(i.demand, k)
 		}
 	}
 	i.mu.Unlock()
@@ -77,9 +86,13 @@ func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 	} else {
 		i.mu.RLock()
 		progress, ok := i.progress[k]
+		evicted := state.Evicted == state.Revision && !i.demand[k]
 		i.mu.RUnlock()
 		if ok && progress.revision == state.Revision {
 			result.IndexState = progress.state
+		}
+		if evicted {
+			result.IndexState = "evicted"
 		}
 	}
 	return result
@@ -206,12 +219,18 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 	if !active {
 		return
 	}
-	folder := filepath.Join(i.store.workspaces.path, k.owner, k.project)
-	if err := i.analyzer.refresh(job, folder, k.project, func() error {
-		return i.store.materialize(job, k, state.Instance, state.Pending)
-	}); err != nil {
-		log.Printf("sync indexing revision %d: %v", state.Revision, err)
-		i.setProgress(k, state.Revision, "error")
+	generation, peak, err := i.rebuild(job, k, state)
+	if err != nil {
+		var wait admissionWait
+		if errors.As(err, &wait) {
+			if wait == "waiting_memory" && !time.Now().Before(i.nextEviction) {
+				i.evictIdle(job, k)
+			}
+			i.setProgress(k, state.Revision, string(wait))
+		} else {
+			log.Printf("sync indexing revision %d: %v", state.Revision, err)
+			i.setProgress(k, state.Revision, "error")
+		}
 		return
 	}
 	defer i.store.lock(k)()
@@ -220,6 +239,16 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 		return
 	}
 	now := time.Now().UTC()
+	current.IndexGeneration = generation
+	i.mu.RLock()
+	size := i.progress[k].size
+	i.mu.RUnlock()
+	if current.MeasuredSize == size {
+		peak = indexCost{max(current.Measured.Heap, peak.Heap), max(current.Measured.Native, peak.Native)}
+	}
+	current.Measured, current.MeasuredSize = peak, size
+	current.Attempt = nil
+	current.Evicted = 0
 	current.IndexedAt, current.IndexedRevision = &now, state.Revision
 	if err := i.store.save(k, current); err != nil {
 		log.Printf("sync index status: %v", err)
@@ -227,6 +256,10 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 		return
 	}
 	i.setProgress(k, state.Revision, "ready")
+	i.mu.Lock()
+	i.resident[k] = now
+	delete(i.demand, k)
+	i.mu.Unlock()
 }
 
 // A scan of a ready project only inspects the receipt. MCP readers may keep
@@ -252,8 +285,12 @@ func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool
 	i.mu.RLock()
 	active := i.active[k.owner]
 	progress := i.progress[k]
+	wanted := i.demand[k]
 	i.mu.RUnlock()
 	if !active || state.Revision == 0 {
+		return state, false
+	}
+	if state.Evicted == state.Revision && !wanted {
 		return state, false
 	}
 	due := state.IndexAfter
@@ -281,10 +318,24 @@ func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool
 		return state, false
 	}
 	folder := filepath.Join(i.store.workspaces.path, k.owner, k.project)
-	if _, registered := folders[folder]; progress.revision == state.Revision && progress.state == "ready" &&
-		(!periodic || registered) {
+	_, registered := folders[folder]
+	if periodic && registered && i.budget != nil {
+		// Even a pre-upgrade index occupies space. It may be evicted, but
+		// only a receipt from this exact live JVM can be adopted as ready.
+		i.mu.Lock()
+		if _, exists := i.resident[k]; !exists {
+			i.resident[k] = time.Now()
+		}
+		i.mu.Unlock()
+		m, err := i.budget.read()
+		if err == nil && state.IndexGeneration == m.Generation && state.IndexedRevision == state.Revision && state.Attempt == nil && len(state.Pending) == 0 && state.Evicted == 0 {
+			if progress.state != "ready" || progress.revision != state.Revision {
+				i.setProgress(k, state.Revision, "ready")
+			}
+			return state, false
+		}
+	} else if progress.revision == state.Revision && progress.state == "ready" && (!periodic || registered) {
 		return state, false
 	}
-	i.setProgress(k, state.Revision, "pending")
 	return state, true
 }
