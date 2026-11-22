@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-const bulkQuietTime = 10 * time.Second
-
 type indexProgress struct {
 	size         indexCost
 	costRevision int64
@@ -210,6 +208,11 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 		}
 		return
 	}
+	if i.deferUntil(i.store.indexDue(k, current, time.Now())) {
+		unlock()
+		return
+	}
+	state = current
 	unlock()
 	job, finish := i.jobs.startFor(ctx, k.owner, indexTimeout)
 	defer finish()
@@ -293,28 +296,11 @@ func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool
 	if state.Evicted == state.Revision && !wanted {
 		return state, false
 	}
-	due := state.IndexAfter
-	if !due.IsZero() && state.Plan != nil {
-		// Actual writes in the next plan extend the idle interval. Polling the
-		// status endpoint and retrying an acknowledged commit do not touch it.
-		dir := stageDir(k, state.Plan.ID)
-		entries, _ := fs.ReadDir(i.store.state.FS(), dir)
-		for _, e := range entries {
-			if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
-				next := info.ModTime().Add(bulkQuietTime)
-				if next.After(due) {
-					due = next
-				}
-			}
-		}
-	}
+	due := i.store.indexDue(k, state, time.Now())
 	if progress.revision == state.Revision && progress.retryAt.After(due) {
 		due = progress.retryAt
 	}
-	if time.Now().Before(due) {
-		if i.nextWake.IsZero() || due.Before(i.nextWake) {
-			i.nextWake = due
-		}
+	if i.deferUntil(due) {
 		return state, false
 	}
 	folder := filepath.Join(i.store.workspaces.path, k.owner, k.project)
@@ -338,4 +324,14 @@ func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool
 		return state, false
 	}
 	return state, true
+}
+
+func (i *syncIndexer) deferUntil(due time.Time) bool {
+	if !time.Now().Before(due) {
+		return false
+	}
+	if i.nextWake.IsZero() || due.Before(i.nextWake) {
+		i.nextWake = due
+	}
+	return true
 }

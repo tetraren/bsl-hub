@@ -47,8 +47,10 @@ type syncPlan struct {
 }
 
 type planResult struct {
-	PlanID string   `json:"planId"`
-	Upload []string `json:"upload"`
+	PlanID            string   `json:"planId"`
+	Upload            []string `json:"upload"`
+	BatchUpload       bool     `json:"batchUpload,omitempty"`
+	BatchMaxFileBytes int64    `json:"batchMaxFileBytes,omitempty"`
 }
 
 type syncStatus struct {

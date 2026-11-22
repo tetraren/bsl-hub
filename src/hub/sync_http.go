@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -68,6 +69,7 @@ func (a *syncAPI) routes(mux *http.ServeMux, base string) {
 	v1.HandleFunc("DELETE "+base+"/v1/projects", a.removeProject)
 	v1.HandleFunc("POST "+base+"/v1/plan", a.plan)
 	v1.HandleFunc("PUT "+base+"/v1/files", a.files)
+	v1.HandleFunc("PUT "+base+"/v1/batch", a.batch)
 	v1.HandleFunc("POST "+base+"/v1/commit", a.commit)
 	v1.HandleFunc("GET "+base+"/v1/status", a.status)
 	mux.Handle(base+"/v1/", a.auth.authorize(http.NewCrossOriginProtection().Handler(v1)))
@@ -170,6 +172,8 @@ func (a *syncAPI) plan(w http.ResponseWriter, r *http.Request) {
 		syncError(w, err)
 		return
 	}
+	result.BatchUpload = true
+	result.BatchMaxFileBytes = maxBatchFileSize
 	writeSyncJSON(w, http.StatusOK, result)
 }
 
@@ -184,13 +188,19 @@ func (a *syncAPI) files(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid plan or file path", http.StatusBadRequest)
 		return
 	}
-	if r.ContentLength > maxUploadBody {
-		http.Error(w, "upload exceeds limit", http.StatusRequestEntityTooLarge)
-		return
-	}
 	encoding := r.Header.Get("Content-Encoding")
 	if !slices.Contains([]string{"", "identity", "zstd"}, encoding) {
 		http.Error(w, "unsupported Content-Encoding", http.StatusUnsupportedMediaType)
+		return
+	}
+	a.readUpload(w, r, k, id, maxUploadBody, encoding, func(ctx context.Context, input io.Reader) error {
+		return a.store.receive(ctx, k, id, file, input)
+	})
+}
+
+func (a *syncAPI) readUpload(w http.ResponseWriter, r *http.Request, k syncKey, id string, limit int64, encoding string, receive func(context.Context, io.Reader) error) {
+	if r.ContentLength > limit {
+		http.Error(w, "upload exceeds limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 	select {
@@ -204,10 +214,19 @@ func (a *syncAPI) files(w http.ResponseWriter, r *http.Request) {
 	ctx, finish := a.dir.jobs.start(r.Context(), k.owner)
 	defer finish()
 	controller := http.NewResponseController(w)
+	// The server's general read deadline must not consume the upload budget
+	// while the plan is being admitted.
+	_ = controller.SetReadDeadline(time.Time{})
+	complete, err := a.store.beginUpload(ctx, k, id)
+	if err != nil {
+		syncError(w, err)
+		return
+	}
+	defer complete()
 	_ = controller.SetReadDeadline(time.Now().Add(35 * time.Second))
 	stop := context.AfterFunc(ctx, func() { _ = controller.SetReadDeadline(time.Now()) })
 	defer stop()
-	body := http.MaxBytesReader(w, r.Body, maxUploadBody)
+	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
 	var input io.Reader = body
 	if encoding == "zstd" {
@@ -219,8 +238,21 @@ func (a *syncAPI) files(w http.ResponseWriter, r *http.Request) {
 		defer decoder.Close()
 		input = decoder
 	}
-	if err := a.store.receive(ctx, k, id, file, input); err != nil {
-		syncError(w, err)
+	if err := receive(ctx, input); err != nil {
+		var overflow *http.MaxBytesError
+		var networkError net.Error
+		switch {
+		case ctx.Err() != nil:
+			syncError(w, ctx.Err())
+		case errors.Is(err, os.ErrDeadlineExceeded), errors.As(err, &networkError) && networkError.Timeout():
+			http.Error(w, "upload body read timed out", http.StatusRequestTimeout)
+		case errors.As(err, &overflow), errors.Is(err, errBatchTooLarge):
+			http.Error(w, "upload exceeds limit", http.StatusRequestEntityTooLarge)
+		case errors.Is(err, errBatchFormat):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		default:
+			syncError(w, err)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -280,10 +312,7 @@ func (a *syncAPI) commit(w http.ResponseWriter, r *http.Request) {
 		syncError(w, err)
 		return
 	}
-	state.IndexAfter = time.Time{}
-	if r.URL.Query().Get("more") == "1" {
-		state.IndexAfter = time.Now().UTC().Add(bulkQuietTime)
-	}
+	state.IndexAfter = time.Now().UTC().Add(bulkQuietTime)
 	state, err = a.store.accept(k, state)
 	if err != nil {
 		syncError(w, err)

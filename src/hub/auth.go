@@ -64,6 +64,7 @@ func protectedResourceMetadata(resource *url.URL, issuer, scope, clientID string
 	}
 	if clientID != "" {
 		metadata["client_id"] = clientID
+		metadata["hub_version"] = hubVersion
 	}
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -31,6 +31,8 @@ type syncStore struct {
 	state      *os.Root
 	workspaces *workspaces
 	createMu   sync.Mutex
+	uploadMu   sync.Mutex
+	receiving  map[uploadProject]int
 	viewsMu    sync.Mutex
 	views      map[syncKey]*projectView
 }
@@ -349,7 +351,7 @@ func (s *syncStore) plan(ctx context.Context, k syncKey, req planRequest) (planR
 	}
 	id := hexDigest(sha256.Sum256(body))
 	if state.LastPlanID == id {
-		return planResult{id, []string{}}, nil
+		return planResult{PlanID: id, Upload: []string{}}, nil
 	}
 	if *req.BaseRevision != state.Revision {
 		return planResult{}, errSyncConflict
@@ -367,7 +369,7 @@ func (s *syncStore) plan(ctx context.Context, k syncKey, req planRequest) (planR
 		return planResult{}, err
 	}
 	state.Plan = &p
-	if !state.IndexAfter.IsZero() && (previous == nil || previous.ID != id) {
+	if state.Revision != 0 && (previous == nil || previous.ID != id) {
 		state.IndexAfter = time.Now().UTC().Add(bulkQuietTime)
 	}
 	if err := s.save(k, state); err != nil {
@@ -380,7 +382,7 @@ func (s *syncStore) plan(ctx context.Context, k syncKey, req planRequest) (planR
 }
 
 func (s *syncStore) missingUploads(k syncKey, p syncPlan) (planResult, error) {
-	result := planResult{p.ID, []string{}}
+	result := planResult{PlanID: p.ID, Upload: []string{}}
 	for i, change := range p.Changes {
 		if change.Action == "delete" {
 			continue
@@ -402,7 +404,7 @@ func (s *syncStore) verifyUpload(k syncKey, id, file string) (syncChange, int, e
 	if err != nil {
 		return syncChange{}, 0, err
 	}
-	if state.Applying || state.Deleting || state.Plan == nil || state.Plan.ID != id || !time.Now().Before(state.Plan.ExpiresAt) {
+	if !acceptsUpload(state, id) {
 		return syncChange{}, 0, errSyncConflict
 	}
 	for i, change := range state.Plan.Changes {
@@ -416,11 +418,18 @@ func (s *syncStore) verifyUpload(k syncKey, id, file string) (syncChange, int, e
 var errContent = errors.New("uploaded bytes do not match the planned size and SHA-256")
 
 func (s *syncStore) receive(ctx context.Context, k syncKey, id, file string, input io.Reader) error {
+	return s.receiveUpload(ctx, k, id, file, -1, input)
+}
+
+func (s *syncStore) receiveUpload(ctx context.Context, k syncKey, id, file string, declared int64, input io.Reader) error {
 	unlock := s.lock(k)
 	change, slot, err := s.verifyUpload(k, id, file)
 	unlock()
 	if err != nil {
 		return err
+	}
+	if declared >= 0 && change.Size != declared {
+		return errContent
 	}
 	temp := path.Join(stageDir(k, id), ".upload-"+rand.Text())
 	out, err := s.state.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -431,7 +440,10 @@ func (s *syncStore) receive(ctx context.Context, k syncKey, id, file string, inp
 	hash := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(out, hash), io.LimitReader(input, change.Size+1))
 	if copyErr != nil || n != change.Size || hex.EncodeToString(hash.Sum(nil)) != change.SHA256 {
-		out.Close()
+		_ = out.Close()
+		if copyErr != nil {
+			return errors.Join(errContent, copyErr)
+		}
 		return errContent
 	}
 	if err := errors.Join(out.Sync(), out.Close()); err != nil {

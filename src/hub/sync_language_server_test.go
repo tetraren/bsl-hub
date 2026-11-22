@@ -128,6 +128,17 @@ func TestRevisionIndexWithLanguageServer(t *testing.T) {
 	}
 	<-done
 	check(1, "ПерваяВерсия")
+	accepted, err := store.load(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := time.NewTimer(time.Until(accepted.IndexAfter))
+	defer quiet.Stop()
+	select {
+	case <-quiet.C:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	idx.reconcileProject(ctx, key, false, nil)
 	check(2, "НоваяВерсия")
 }

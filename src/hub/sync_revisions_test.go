@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -128,6 +131,9 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 		t.Helper()
 		r := httptest.NewRequest(method, target, bytes.NewReader(body))
 		r = r.WithContext(context.WithValue(t.Context(), identityKey{}, identity{k.owner, "test"}))
+		if strings.HasPrefix(target, "/sync/v1/batch?") {
+			r.Header.Set("Content-Encoding", "zstd")
+		}
 		w := httptest.NewRecorder()
 		h(w, r)
 		if w.Code != want {
@@ -153,13 +159,25 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 		if err := json.Unmarshal(request("POST", "/sync/v1/plan", api.plan, body, 200), &plan); err != nil {
 			t.Fatal(err)
 		}
+		query := url.Values{"project": {k.project}, "planId": {plan.PlanID}}
+		var records []byte
+		var count uint16
 		for _, e := range edits {
 			if e.action == "delete" {
 				continue
 			}
-			query := url.Values{"project": {k.project}, "path": {e.name}, "planId": {plan.PlanID}}
-			request("PUT", "/sync/v1/files?"+query.Encode(), api.files, []byte(e.value), 204)
+			count++
+			records = binary.BigEndian.AppendUint16(records, uint16(len(e.name)))
+			records = binary.BigEndian.AppendUint32(records, uint32(len(e.value)))
+			records = append(append(records, e.name...), e.value...)
 		}
+		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer encoder.Close()
+		raw := append(binary.BigEndian.AppendUint16([]byte(batchMagic), count), records...)
+		request("PUT", "/sync/v1/batch?"+query.Encode(), api.batch, encoder.EncodeAll(raw, nil), 204)
 		body, _ = json.Marshal(map[string]string{"project": k.project, "planId": plan.PlanID})
 		var status syncStatus
 		endpoint := "/sync/v1/commit"
@@ -177,6 +195,17 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	}
 	api.index.setActive(map[string]bool{k.owner: true})
 	commit(0, false, edit{module, "add", initial}, edit{"Meta.xml", "add", "<rev1/>"}, edit{"Old.bsl", "add", "old"})
+	st, err := accepted.load(k)
+	if err != nil || time.Until(st.IndexAfter) <= 0 {
+		t.Fatal("single commit did not start quiet period", err)
+	}
+	if _, ready := api.index.nextRevision(t.Context(), k, false, nil); ready {
+		t.Fatal("indexing was admitted before the quiet period")
+	}
+	st.IndexAfter = time.Now().Add(-time.Second)
+	if err := accepted.save(k, st); err != nil {
+		t.Fatal(err)
+	}
 	go func() { defer close(done); api.index.reconcileProject(t.Context(), k, false, nil) }()
 	select {
 	case <-ready:
@@ -185,16 +214,17 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("analysis timed out")
 	}
-	commit(1, true, edit{module, "modify", "version 2"}, edit{"Meta.xml", "modify", "<rev2/>"}, edit{"Old.bsl", "delete", "old"}, edit{"Moved.bsl", "add", "old"})
-	st, err := accepted.load(k)
+	commit(1, true, edit{module, "modify", strings.Repeat("x", 768<<10)}, edit{"Meta.xml", "modify", "<rev2/>"}, edit{"Old.bsl", "delete", "old"}, edit{"Moved.bsl", "add", "old"})
+	st, err = accepted.load(k)
 	if err != nil || time.Until(st.IndexAfter) <= 0 {
 		t.Fatal("missing durable bulk delay", err)
 	}
+	previousDeadline := st.IndexAfter
 	commit(2, false, edit{module, "modify", "version 3"}, edit{"Meta.xml", "delete", "<rev2/>"}, edit{"Old.bsl", "add", "recreated"})
 	close(release)
 	<-done
 	st, err = accepted.load(k)
-	if err != nil || st.IndexedRevision != 1 || st.Revision != 3 || !st.IndexAfter.IsZero() || len(st.Pending) != 2 {
+	if err != nil || st.IndexedRevision != 1 || st.Revision != 3 || !st.IndexAfter.After(previousDeadline) || len(st.Pending) != 2 {
 		t.Fatalf("index clobbered receipts: %+v, %v", st, err)
 	}
 	if api.index.status(k, st).IndexState == "ready" {
@@ -204,6 +234,13 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	reopened := openTestStore(t, accepted.workspaces.path, accepted.state.Name())
 	worker := newSyncIndexer(reopened, analyzer, &dir.jobs)
 	worker.setActive(map[string]bool{k.owner: true})
+	if _, ready := worker.nextRevision(t.Context(), k, false, nil); ready || !worker.nextWake.Equal(st.IndexAfter) {
+		t.Fatal("restart did not preserve the quiet period")
+	}
+	st.IndexAfter = time.Now().Add(-time.Second)
+	if err := reopened.save(k, st); err != nil {
+		t.Fatal(err)
+	}
 	worker.reconcileProject(t.Context(), k, true, nil)
 	st, err = reopened.load(k)
 	if err != nil || len(st.Pending) != 0 || st.IndexedRevision != 3 || worker.status(k, st).IndexState != "ready" {
