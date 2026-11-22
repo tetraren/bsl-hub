@@ -16,10 +16,10 @@ import (
 
 const (
 	syncScope     = "sync:write"
-	maxXMLBytes   = 16 << 20
+	maxXMLBytes   = 87_789_534 // Twice the largest XML file in the Enterprise 2.6.2.76 XML export.
 	maxPlanBytes  = 128 << 20
 	maxChanges    = 128
-	maxUploadBody = maxXMLBytes + 1<<20
+	maxUploadBody = max(maxModuleBytes, maxXMLBytes) + 1<<20
 	planLifetime  = 24 * time.Hour
 )
 

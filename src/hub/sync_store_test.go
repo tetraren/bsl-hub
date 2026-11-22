@@ -112,6 +112,14 @@ func TestResumePublicationAfterPartialApply(t *testing.T) {
 func TestSyncUploadLimits(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	for _, item := range []syncChange{
+		{Path: "Module.bsl", Action: "add", Size: maxModuleBytes, SHA256: hash},
+		{Path: "Configuration.xml", Action: "add", Size: maxXMLBytes, SHA256: hash},
+	} {
+		if err := validateChanges([]syncChange{item}); err != nil {
+			t.Fatalf("file at the size limit was rejected: %v", err)
+		}
+	}
+	for _, item := range []syncChange{
 		{Path: "Данные.DT", Action: "add", Size: 4, SHA256: hash},
 		{Path: "Данные.DT.xml", Action: "add", Size: 4, SHA256: hash},
 		{Path: "Module.bsl", Action: "add", Size: maxModuleBytes + 1, SHA256: hash},

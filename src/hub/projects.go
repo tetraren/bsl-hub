@@ -22,7 +22,7 @@ const (
 	maxProjects       = 32
 	maxPreviewFiles   = 40
 	maxPreviewEntries = 1500
-	maxModuleBytes    = 2 << 20
+	maxModuleBytes    = 20_433_526 // Twice the largest BSL module in Enterprise 2.6.2.76 EDT.
 )
 
 type workspaces struct {
