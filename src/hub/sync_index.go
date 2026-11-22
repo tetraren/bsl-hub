@@ -92,6 +92,14 @@ func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 		if evicted {
 			result.IndexState = "evicted"
 		}
+		switch result.IndexState {
+		case "waiting_memory", "insufficient_memory", "index_interrupted":
+			if i.budget != nil {
+				if sample, err := i.budget.read(); err == nil {
+					result.AnalyzerMemoryLimitBytes = sample.Limit
+				}
+			}
+		}
 	}
 	return result
 }

@@ -71,6 +71,36 @@ func TestMemoryAdmission(t *testing.T) {
 	}
 }
 
+func TestIndexStatusReportsAnalyzerMemoryLimit(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "sample.json")
+	sample := memorySample{Generation: "jvm", Timestamp: time.Now().UnixMilli(), Limit: 1536 * mib, Current: 128 * mib, Headroom: 1408 * mib, HeapMax: 1024 * mib}
+	content, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	key := syncKey{"4eea0e98-3532-4d5a-952f-4ac71b16ca02", "sample"}
+	idx := newSyncIndexer(nil, nil, nil)
+	idx.budget = &memoryGate{file: file}
+	idx.setActive(map[string]bool{key.owner: true})
+	for _, state := range []string{"insufficient_memory", "waiting_memory", "index_interrupted"} {
+		idx.setProgress(key, 1, state)
+		got := idx.status(key, syncState{Revision: 1})
+		if got.IndexState != state || got.AnalyzerMemoryLimitBytes != sample.Limit {
+			t.Errorf("unexpected status: %+v", got)
+		}
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	idx.setProgress(key, 1, "metrics_unavailable")
+	if got := idx.status(key, syncState{Revision: 1}); got.AnalyzerMemoryLimitBytes != 0 || got.IndexState != "metrics_unavailable" {
+		t.Fatalf("missing metrics must not diagnose memory pressure: %+v", got)
+	}
+}
+
 // Runs in a disposable analyzer container with only the approved TestBSL sample.
 func TestTwoTestBSLRepositories(t *testing.T) {
 	endpoint, file, fixture := os.Getenv("BSL_TEST_MCP_URL"), os.Getenv("BSL_TEST_MEMORY_SAMPLE"), os.Getenv("BSL_TEST_FIXTURE_ZIP")

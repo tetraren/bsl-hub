@@ -54,15 +54,16 @@ type planResult struct {
 }
 
 type syncStatus struct {
-	Project         string     `json:"project"`
-	Owner           string     `json:"owner"`
-	Version         string     `json:"version"`
-	Revision        int64      `json:"revision"`
-	LastPlanID      string     `json:"lastPlanId,omitempty"`
-	SyncState       string     `json:"syncState"`
-	IndexState      string     `json:"indexState"`
-	IndexedRevision int64      `json:"indexedRevision"`
-	IndexedAt       *time.Time `json:"indexedAt,omitempty"`
+	Project                  string     `json:"project"`
+	Owner                    string     `json:"owner"`
+	Version                  string     `json:"version"`
+	Revision                 int64      `json:"revision"`
+	LastPlanID               string     `json:"lastPlanId,omitempty"`
+	SyncState                string     `json:"syncState"`
+	IndexState               string     `json:"indexState"`
+	IndexedRevision          int64      `json:"indexedRevision"`
+	IndexedAt                *time.Time `json:"indexedAt,omitempty"`
+	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
 }
 
 type syncState struct {
@@ -79,9 +80,10 @@ type syncState struct {
 	Applying        bool          `json:"applying,omitempty"`
 	IndexAfter      time.Time     `json:"indexAfter,omitzero"`
 	// Pending contains durable plan IDs in commit order. Older states have a fully materialized workspace.
-	Pending         []string   `json:"pendingPublications,omitempty"`
-	IndexedRevision int64      `json:"indexedRevision,omitempty"`
-	IndexedAt       *time.Time `json:"indexedAt,omitempty"`
+	Pending                  []string   `json:"pendingPublications,omitempty"`
+	IndexedRevision          int64      `json:"indexedRevision,omitempty"`
+	IndexedAt                *time.Time `json:"indexedAt,omitempty"`
+	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
 }
 
 func (s syncState) version(k syncKey) string {
