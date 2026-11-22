@@ -15,6 +15,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const hubVersion = "0.4.0-dev"
+
 func env(key string) string {
 	value := os.Getenv(key)
 	if value == "" {
@@ -79,7 +81,7 @@ func main() {
 	} else {
 		close(indexStopped)
 	}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "BSL Sync Hub", Version: "0.3.5"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "BSL Sync Hub", Version: hubVersion}, nil)
 	annotation := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "list_projects", Description: "List your BSL projects with relative paths to BSL modules and XML metadata. The per-project file list is bounded.", Annotations: annotation,

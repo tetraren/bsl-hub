@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
 	"io/fs"
 	"os"
@@ -31,15 +30,9 @@ var (
 type syncStore struct {
 	state      *os.Root
 	workspaces *workspaces
-	seed       maphash.Seed
-	locks      [128]sync.Mutex
 	createMu   sync.Mutex
-}
-
-func (s *syncStore) lock(k syncKey) func() {
-	lock := &s.locks[maphash.String(s.seed, k.dir())%uint64(len(s.locks))]
-	lock.Lock()
-	return lock.Unlock
+	viewsMu    sync.Mutex
+	views      map[syncKey]*projectView
 }
 
 func (s *syncStore) load(k syncKey) (syncState, error) {
@@ -171,40 +164,142 @@ func (s *syncStore) openProject(k syncKey) (*os.Root, error) {
 	return s.workspaces.root.OpenRoot(k.dir())
 }
 
-// lookupTargets only reads the directories named in the batch, checking aliases and file types.
-func lookupTargets(ctx context.Context, repo *os.Root, changes []syncChange) ([]syncChange, error) {
-	dirs := make(map[string]map[string]fs.DirEntry)
-	changed := make([]syncChange, 0, len(changes))
-	for _, change := range changes {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+// resolve reads the accepted version of a path, including revisions not yet installed
+// in the analyzer workspace. Virtual directories survive deletion of their last file.
+type acceptedTree struct {
+	root    *os.Root
+	dirs    map[string]map[string]fs.DirEntry
+	pending map[string]syncChange
+}
+
+func (v *acceptedTree) resolve(name string) (*syncChange, error) {
+	parts := strings.Split(name, "/")
+	parent, physical := ".", true
+	for i, part := range parts {
+		var entry fs.DirEntry
+		if physical {
+			entries, ok := v.dirs[parent]
+			if !ok {
+				list, err := fs.ReadDir(v.root.FS(), parent)
+				if err != nil {
+					return nil, err
+				}
+				entries = make(map[string]fs.DirEntry, len(list))
+				for _, child := range list {
+					folded := strings.ToUpper(child.Name())
+					if entries[folded] != nil {
+						return nil, errSyncConflict
+					}
+					entries[folded] = child
+				}
+				v.dirs[parent] = entries
+			}
+			entry = entries[strings.ToUpper(part)]
 		}
-		entry, err := lookupPath(repo, dirs, change.Path)
-		if err != nil {
-			return nil, err
-		}
-		if entry == nil {
-			if change.Action != "add" {
+		parent = path.Join(parent, part)
+		if staged, ok := v.pending[strings.ToUpper(parent)]; ok {
+			if staged.Action == "delete" {
+				return nil, nil
+			}
+			if staged.Path != parent {
 				return nil, errSyncConflict
 			}
-			changed = append(changed, change)
+			if i == len(parts)-1 {
+				if staged.Action == "dir" {
+					return nil, errSyncConflict
+				}
+				return &staged, nil
+			}
+			if staged.Action != "dir" {
+				return nil, errSyncConflict
+			}
+			physical = entry != nil && entry.Name() == part && entry.IsDir()
+			continue
+		}
+		if entry == nil {
+			return nil, nil
+		}
+		if entry.Name() != part {
+			return nil, errSyncConflict
+		}
+		if i < len(parts)-1 {
+			if !entry.IsDir() {
+				return nil, errSyncConflict
+			}
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return nil, err
 		}
-		if !info.Mode().IsRegular() || info.Size() > syncFileLimit(change.Path) || !singleLink(repo, change.Path, info) {
+		if !safeFile(v.root, name, info, syncFileLimit(name)) {
 			return nil, errSyncConflict
 		}
-		hash, err := hashFile(repo, change.Path, info.Size())
+		hash, err := hashFile(v.root, name, info.Size())
+		if err != nil {
+			return nil, err
+		}
+		return &syncChange{Path: name, Size: info.Size(), SHA256: hash}, nil
+	}
+	return nil, errSyncConflict
+}
+
+func (s *syncStore) lookupTargets(ctx context.Context, k syncKey, state syncState, changes []syncChange) ([]syncChange, error) {
+	repo, err := s.openProject(k)
+	if err != nil {
+		return nil, err
+	}
+	defer repo.Close()
+	tree := acceptedTree{root: repo, dirs: make(map[string]map[string]fs.DirEntry), pending: make(map[string]syncChange)}
+	if len(state.Pending) != 0 {
+		wanted := make(map[string]bool)
+		for _, c := range changes {
+			for p := c.Path; p != "."; p = path.Dir(p) {
+				wanted[strings.ToUpper(p)] = true
+			}
+		}
+		for _, id := range state.Pending {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			p, err := s.readAcceptedPlan(k, id)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range p.Changes {
+				if key := strings.ToUpper(c.Path); wanted[key] {
+					tree.pending[key] = c
+				}
+				if c.Action == "delete" {
+					continue
+				}
+				for dir := path.Dir(c.Path); dir != "."; dir = path.Dir(dir) {
+					if key := strings.ToUpper(dir); wanted[key] {
+						tree.pending[key] = syncChange{Path: dir, Action: "dir"}
+					}
+				}
+			}
+		}
+	}
+	changed := make([]syncChange, 0, len(changes))
+	for _, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entry, err := tree.resolve(change.Path)
 		if err != nil {
 			return nil, err
 		}
 		switch {
-		case change.Action == "delete" && hash != change.PreviousSHA256:
-			return nil, errSyncConflict
-		case change.Action != "delete" && hash == change.SHA256 && info.Size() == change.Size:
+		case entry == nil:
+			if change.Action != "add" {
+				return nil, errSyncConflict
+			}
+		case change.Action == "delete":
+			if entry.SHA256 != change.PreviousSHA256 {
+				return nil, errSyncConflict
+			}
+		case entry.SHA256 == change.SHA256 && entry.Size == change.Size:
 			continue
 		case change.Action == "add":
 			return nil, errSyncConflict
@@ -212,44 +307,6 @@ func lookupTargets(ctx context.Context, repo *os.Root, changes []syncChange) ([]
 		changed = append(changed, change)
 	}
 	return changed, nil
-}
-
-func lookupPath(repo *os.Root, dirs map[string]map[string]fs.DirEntry, name string) (fs.DirEntry, error) {
-	parts := strings.Split(name, "/")
-	parent := "."
-	for i, part := range parts {
-		entries, ok := dirs[parent]
-		if !ok {
-			list, err := fs.ReadDir(repo.FS(), parent)
-			if err != nil {
-				return nil, err
-			}
-			entries = make(map[string]fs.DirEntry, len(list))
-			for _, entry := range list {
-				folded := strings.ToUpper(entry.Name())
-				if _, duplicate := entries[folded]; duplicate {
-					return nil, errSyncConflict
-				}
-				entries[folded] = entry
-			}
-			dirs[parent] = entries
-		}
-		entry := entries[strings.ToUpper(part)]
-		if entry == nil {
-			return nil, nil
-		}
-		if entry.Name() != part {
-			return nil, errSyncConflict
-		}
-		if i == len(parts)-1 {
-			return entry, nil
-		}
-		if !entry.IsDir() {
-			return nil, errSyncConflict
-		}
-		parent = path.Join(parent, part)
-	}
-	return nil, errSyncConflict
 }
 
 func hashFile(root *os.Root, name string, size int64) (string, error) {
@@ -300,12 +357,7 @@ func (s *syncStore) plan(ctx context.Context, k syncKey, req planRequest) (planR
 	if p := state.Plan; p != nil && p.ID == id && time.Now().Before(p.ExpiresAt) {
 		return s.missingUploads(k, *p)
 	}
-	repo, err := s.openProject(k)
-	if err != nil {
-		return planResult{}, err
-	}
-	defer repo.Close()
-	changes, err := lookupTargets(ctx, repo, req.Changes)
+	changes, err := s.lookupTargets(ctx, k, state, req.Changes)
 	if err != nil {
 		return planResult{}, err
 	}
@@ -315,6 +367,9 @@ func (s *syncStore) plan(ctx context.Context, k syncKey, req planRequest) (planR
 		return planResult{}, err
 	}
 	state.Plan = &p
+	if !state.IndexAfter.IsZero() && (previous == nil || previous.ID != id) {
+		state.IndexAfter = time.Now().UTC().Add(bulkQuietTime)
+	}
 	if err := s.save(k, state); err != nil {
 		return planResult{}, err
 	}
@@ -398,12 +453,7 @@ func (s *syncStore) receive(ctx context.Context, k syncKey, id, file string, inp
 
 func (s *syncStore) prepareCommit(ctx context.Context, k syncKey, state syncState) error {
 	p := state.Plan
-	repo, err := s.openProject(k)
-	if err != nil {
-		return err
-	}
-	defer repo.Close()
-	checked, err := lookupTargets(ctx, repo, p.Changes)
+	checked, err := s.lookupTargets(ctx, k, state, p.Changes)
 	if err != nil {
 		return err
 	}
@@ -478,7 +528,7 @@ func (s *syncStore) expire(k syncKey, state *syncState) {
 		if !entry.IsDir() || !digestPattern.MatchString(name) {
 			continue
 		}
-		if state.Plan == nil || state.Plan.ID != name {
+		if (state.Plan == nil || state.Plan.ID != name) && !slices.Contains(state.Pending, name) {
 			_ = s.state.RemoveAll(stageDir(k, name))
 		}
 	}

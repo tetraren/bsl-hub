@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"hash/maphash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +22,7 @@ func openTestStore(t *testing.T, workspacePath, statePath string) *syncStore {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { state.Close() })
-	return &syncStore{workspaces: &workspaces{root: work, path: workspacePath}, state: state, seed: maphash.MakeSeed()}
+	return &syncStore{workspaces: &workspaces{root: work, path: workspacePath}, state: state}
 }
 
 func TestResumePublicationAfterPartialApply(t *testing.T) {

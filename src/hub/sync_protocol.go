@@ -64,12 +64,15 @@ type syncStatus struct {
 }
 
 type syncState struct {
-	Instance        string     `json:"instance,omitempty"`
-	Deleting        bool       `json:"deleting,omitempty"`
-	Revision        int64      `json:"revision"`
-	LastPlanID      string     `json:"lastPlanId,omitempty"`
-	Plan            *syncPlan  `json:"plan,omitempty"`
-	Applying        bool       `json:"applying,omitempty"`
+	Instance   string    `json:"instance,omitempty"`
+	Deleting   bool      `json:"deleting,omitempty"`
+	Revision   int64     `json:"revision"`
+	LastPlanID string    `json:"lastPlanId,omitempty"`
+	Plan       *syncPlan `json:"plan,omitempty"`
+	Applying   bool      `json:"applying,omitempty"`
+	IndexAfter time.Time `json:"indexAfter,omitzero"`
+	// Pending contains durable plan IDs in commit order. Older states have a fully materialized workspace.
+	Pending         []string   `json:"pendingPublications,omitempty"`
 	IndexedRevision int64      `json:"indexedRevision,omitempty"`
 	IndexedAt       *time.Time `json:"indexedAt,omitempty"`
 }

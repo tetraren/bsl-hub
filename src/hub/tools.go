@@ -17,29 +17,32 @@ type toolsForWorkspace struct {
 	index     *syncIndexer
 }
 
-func (t *toolsForWorkspace) lockReadable(owner, project string, requireIndex bool) (func(), error) {
+func (t *toolsForWorkspace) lockReadable(owner, project string, requireIndex bool) (func(), syncState, error) {
 	if t.index == nil {
-		return func() {}, nil
+		return func() {}, syncState{}, nil
 	}
 	k := syncKey{owner, project}
 	if !k.valid() {
-		return nil, errUnknownProject
+		return nil, syncState{}, errUnknownProject
 	}
-	unlock := t.index.store.lock(k)
+	unlock := t.index.store.tryReadView(k)
+	if unlock == nil {
+		return nil, syncState{}, errors.New("project index is being updated, retry shortly")
+	}
 	state, err := t.index.store.load(k)
 	if errors.Is(err, fs.ErrNotExist) {
-		return unlock, nil
+		return unlock, syncState{}, nil
 	}
 	if err == nil && state.Deleting {
 		unlock()
-		return nil, errDeleting
+		return nil, state, errDeleting
 	}
-	if err == nil && !state.Applying &&
+	if err == nil && !state.Applying && len(state.Pending) == 0 &&
 		(!requireIndex || state.Revision == 0 || t.index.status(k, state).IndexState == "ready") {
-		return unlock, nil
+		return unlock, state, nil
 	}
 	unlock()
-	return nil, errors.New("project publication or indexing is in progress, retry shortly")
+	return nil, state, errors.New("project publication or indexing is in progress, retry shortly")
 }
 
 func (t *toolsForWorkspace) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, projectList, error) {
@@ -54,7 +57,7 @@ func (t *toolsForWorkspace) list(ctx context.Context, _ *mcp.CallToolRequest, _ 
 	}
 	previewCount := 0
 	for _, name := range names {
-		unlock, err := t.lockReadable(user.subject, name, false)
+		unlock, _, err := t.lockReadable(user.subject, name, false)
 		if errors.Is(err, errDeleting) {
 			continue
 		}
@@ -105,7 +108,7 @@ func (t *toolsForWorkspace) symbols(ctx context.Context, _ *mcp.CallToolRequest,
 		}
 		project = names[0]
 	}
-	unlock, err := t.lockReadable(user.subject, project, true)
+	unlock, state, err := t.lockReadable(user.subject, project, true)
 	if err != nil {
 		return nil, result, err
 	}
@@ -115,7 +118,7 @@ func (t *toolsForWorkspace) symbols(ctx context.Context, _ *mcp.CallToolRequest,
 		return nil, result, errUnknownProject
 	}
 	folder := filepath.Join(t.store.path, user.subject, project)
-	result, err = t.analysis.symbols(ctx, folder, project, module, in.File)
+	result, err = t.analysis.symbols(ctx, folder, project, module, in.File, state.Revision > 0)
 	if ctx.Err() != nil {
 		return nil, symbolList{}, errors.New("analysis was cancelled or timed out")
 	}
@@ -124,6 +127,12 @@ func (t *toolsForWorkspace) symbols(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	if t.auth.check(ctx, user) != nil {
 		return nil, symbolList{}, errAccessDenied
+	}
+	if state.Revision > 0 {
+		current, err := t.index.store.load(syncKey{user.subject, project})
+		if err != nil || current.Revision != state.Revision || current.Instance != state.Instance {
+			return nil, symbolList{}, errors.New("project revision changed during analysis, retry shortly")
+		}
 	}
 	return nil, result, nil
 }

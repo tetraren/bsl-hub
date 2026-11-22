@@ -43,7 +43,11 @@ type runningJobs struct {
 }
 
 func (j *runningJobs) start(ctx context.Context, owner string) (context.Context, func()) {
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	return j.startFor(ctx, owner, 35*time.Second)
+}
+
+func (j *runningJobs) startFor(ctx context.Context, owner string, budget time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	task := &job{owner, cancel}
 	j.mu.Lock()
 	if j.jobs == nil {
@@ -131,10 +135,10 @@ func (d *directory) reconcile(ctx context.Context, reason string) {
 		log.Print("Casdoor directory refresh failed")
 		return
 	}
-	d.jobs.cancelInactive(active)
 	if d.syncIndex != nil {
 		d.syncIndex.setActive(active)
 	}
+	d.jobs.cancelInactive(active)
 	total := 0
 	for owner, enabled := range active {
 		if enabled {

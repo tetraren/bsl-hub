@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
 	"io/fs"
 	"log"
@@ -45,7 +44,7 @@ func registerSync(ctx context.Context, mux *http.ServeMux, store *workspaces, di
 	if err != nil {
 		return nil, fmt.Errorf("sync state root: %w", err)
 	}
-	files := &syncStore{state: state, workspaces: store, seed: maphash.MakeSeed()}
+	files := &syncStore{state: state, workspaces: store}
 	auth := newGuard(ctx, clientID, issuer, base, organization, syncScope)
 	auth.strictAudience = clientID
 	index := newSyncIndexer(files, dir.analyzer, &dir.jobs)
@@ -276,12 +275,11 @@ func (a *syncAPI) commit(w http.ResponseWriter, r *http.Request) {
 		syncError(w, err)
 		return
 	}
-	state.Applying = true
-	if err := a.store.save(k, state); err != nil {
-		syncError(w, err)
-		return
+	state.IndexAfter = time.Time{}
+	if r.URL.Query().Get("more") == "1" {
+		state.IndexAfter = time.Now().UTC().Add(bulkQuietTime)
 	}
-	state, err = a.store.publish(k, state)
+	state, err = a.store.accept(k, state)
 	if err != nil {
 		syncError(w, err)
 		return

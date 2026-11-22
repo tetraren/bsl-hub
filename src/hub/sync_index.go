@@ -10,9 +10,13 @@ import (
 	"time"
 )
 
+const bulkQuietTime = 10 * time.Second
+
 type indexProgress struct {
 	revision int64
 	state    string
+	failures int
+	retryAt  time.Time
 }
 
 type syncIndexer struct {
@@ -20,6 +24,7 @@ type syncIndexer struct {
 	analyzer *analyzer
 	jobs     *runningJobs
 	wakeup   chan struct{}
+	nextWake time.Time // owned by the reconciliation goroutine
 
 	mu       sync.RWMutex
 	active   map[string]bool
@@ -83,7 +88,16 @@ func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 func (i *syncIndexer) setProgress(k syncKey, rev int64, state string) {
 	i.mu.Lock()
 	if i.active[k.owner] {
-		i.progress[k] = indexProgress{rev, state}
+		progress := i.progress[k]
+		if progress.revision != rev || state == "ready" {
+			progress = indexProgress{revision: rev}
+		}
+		progress.state = state
+		if state == "error" {
+			progress.failures++
+			progress.retryAt = time.Now().Add(time.Second * time.Duration(10<<min(progress.failures-1, 6)))
+		}
+		i.progress[k] = progress
 	}
 	i.mu.Unlock()
 }
@@ -93,18 +107,33 @@ func (i *syncIndexer) run(ctx context.Context) {
 	defer tick.Stop()
 	i.reconcile(ctx, true)
 	for {
+		var alarm <-chan time.Time
+		var timer *time.Timer
+		if !i.nextWake.IsZero() {
+			timer = time.NewTimer(time.Until(i.nextWake))
+			alarm = timer.C
+		}
+		periodic := false
 		select {
 		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			return
+		case <-alarm:
 		case <-i.wakeup:
-			i.reconcile(ctx, false)
 		case <-tick.C:
-			i.reconcile(ctx, true)
+			periodic = true
 		}
+		if timer != nil {
+			timer.Stop()
+		}
+		i.reconcile(ctx, periodic)
 	}
 }
 
 func (i *syncIndexer) reconcile(ctx context.Context, periodic bool) {
+	i.nextWake = time.Time{}
 	owners, err := fs.ReadDir(i.store.state.FS(), ".")
 	if err != nil {
 		log.Printf("sync index state: %v", err)
@@ -141,27 +170,81 @@ func (i *syncIndexer) reconcile(ctx context.Context, periodic bool) {
 }
 
 func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic bool, folders map[string]string) {
+	state, ready := i.nextRevision(ctx, k, periodic, folders)
+	if !ready {
+		return
+	}
+	defer i.store.lockView(k)()
+	// Deletion can win the tree between scheduling and pinning. Only the
+	// reconciliation worker materializes normal receipts.
 	unlock := i.store.lock(k)
-	defer unlock()
+	current, err := i.store.load(k)
+	if err != nil || current.Instance != state.Instance {
+		unlock()
+		return
+	}
+	if current.Deleting || current.Applying {
+		defer unlock()
+		if current.Deleting {
+			err = i.finishRemoval(ctx, k)
+		} else {
+			_, err = i.store.publish(k, current)
+		}
+		if err != nil {
+			log.Printf("sync project recovery: %v", err)
+		} else {
+			i.signal()
+		}
+		return
+	}
+	unlock()
+	job, finish := i.jobs.startFor(ctx, k.owner, indexTimeout)
+	defer finish()
+	i.mu.RLock()
+	active := i.active[k.owner]
+	i.mu.RUnlock()
+	if !active {
+		return
+	}
+	folder := filepath.Join(i.store.workspaces.path, k.owner, k.project)
+	if err := i.analyzer.refresh(job, folder, k.project, func() error {
+		return i.store.materialize(job, k, state.Instance, state.Pending)
+	}); err != nil {
+		log.Printf("sync indexing revision %d: %v", state.Revision, err)
+		i.setProgress(k, state.Revision, "error")
+		return
+	}
+	defer i.store.lock(k)()
+	current, err = i.store.load(k)
+	if err != nil || current.Instance != state.Instance || current.Deleting || job.Err() != nil {
+		return
+	}
+	now := time.Now().UTC()
+	current.IndexedAt, current.IndexedRevision = &now, state.Revision
+	if err := i.store.save(k, current); err != nil {
+		log.Printf("sync index status: %v", err)
+		i.setProgress(k, state.Revision, "error")
+		return
+	}
+	i.setProgress(k, state.Revision, "ready")
+}
+
+// A scan of a ready project only inspects the receipt. MCP readers may keep
+// using its index during this check.
+func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool, folders map[string]string) (syncState, bool) {
+	defer i.store.lock(k)()
+	if ctx.Err() != nil {
+		return syncState{}, false
+	}
 	state, err := i.store.load(k)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("sync state read: %v", err)
 		}
-		return
+		return state, false
 	}
-	if state.Deleting {
-		if err := i.finishRemoval(ctx, k); err != nil {
-			log.Printf("sync project removal recovery: %v", err)
-		}
-		return
-	}
-	if state.Applying {
-		state, err = i.store.publish(k, state)
-		if err != nil {
-			log.Printf("sync publication recovery: %v", err)
-			return
-		}
+	if state.Deleting || state.Applying {
+		return state, true
 	}
 	if periodic {
 		i.store.expire(k, &state)
@@ -171,27 +254,37 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 	progress := i.progress[k]
 	i.mu.RUnlock()
 	if !active || state.Revision == 0 {
-		return
+		return state, false
+	}
+	due := state.IndexAfter
+	if !due.IsZero() && state.Plan != nil {
+		// Actual writes in the next plan extend the idle interval. Polling the
+		// status endpoint and retrying an acknowledged commit do not touch it.
+		dir := stageDir(k, state.Plan.ID)
+		entries, _ := fs.ReadDir(i.store.state.FS(), dir)
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+				next := info.ModTime().Add(bulkQuietTime)
+				if next.After(due) {
+					due = next
+				}
+			}
+		}
+	}
+	if progress.revision == state.Revision && progress.retryAt.After(due) {
+		due = progress.retryAt
+	}
+	if time.Now().Before(due) {
+		if i.nextWake.IsZero() || due.Before(i.nextWake) {
+			i.nextWake = due
+		}
+		return state, false
 	}
 	folder := filepath.Join(i.store.workspaces.path, k.owner, k.project)
 	if _, registered := folders[folder]; progress.revision == state.Revision && progress.state == "ready" &&
 		(!periodic || registered) {
-		return
+		return state, false
 	}
 	i.setProgress(k, state.Revision, "pending")
-	ctx, finish := i.jobs.start(ctx, k.owner)
-	defer finish()
-	if err := i.analyzer.refresh(ctx, folder, k.project); err != nil {
-		log.Printf("sync indexing revision %d: %v", state.Revision, err)
-		i.setProgress(k, state.Revision, "error")
-		return
-	}
-	now := time.Now().UTC()
-	state.IndexedAt, state.IndexedRevision = &now, state.Revision
-	if err := i.store.save(k, state); err != nil {
-		log.Printf("sync index status: %v", err)
-		i.setProgress(k, state.Revision, "error")
-		return
-	}
-	i.setProgress(k, state.Revision, "ready")
+	return state, true
 }

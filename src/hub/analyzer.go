@@ -59,10 +59,14 @@ func (a *analyzer) acquire(ctx context.Context) error {
 }
 
 func (a *analyzer) connect(ctx context.Context) (*mcp.ClientSession, error) {
-	client := mcp.NewClient(&mcp.Implementation{Name: "bsl-hub", Version: "0.3.0"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})
+	return a.connectWith(ctx, a.client)
+}
+
+func (a *analyzer) connectWith(ctx context.Context, httpClient *http.Client) (*mcp.ClientSession, error) {
+	client := mcp.NewClient(&mcp.Implementation{Name: "bsl-hub", Version: hubVersion}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})
 	transport := &mcp.StreamableClientTransport{
 		Endpoint: a.endpoint, DisableStandaloneSSE: true, MaxRetries: -1,
-		MaxEventSize: 2 << 20, HTTPClient: a.client,
+		MaxEventSize: 2 << 20, HTTPClient: httpClient,
 	}
 	return client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 }
@@ -177,12 +181,16 @@ func (a *analyzer) unindex(ctx context.Context, folder string) error {
 	return err
 }
 
-func (a *analyzer) refresh(ctx context.Context, folder, project string) error {
+const indexTimeout = 10 * time.Minute
+
+func (a *analyzer) refresh(ctx context.Context, folder, project string, prepare func() error) error {
 	if err := a.acquire(ctx); err != nil {
 		return err
 	}
 	defer func() { <-a.exclusive }()
-	session, err := a.connect(ctx)
+	client := *a.client
+	client.Timeout = indexTimeout
+	session, err := a.connectWith(ctx, &client)
 	if err != nil {
 		return err
 	}
@@ -194,22 +202,28 @@ func (a *analyzer) refresh(ctx context.Context, folder, project string) error {
 	if err := removeWorkspaceIndex(ctx, session, folders[folder]); err != nil {
 		return err
 	}
+	if err := prepare(); err != nil {
+		return err
+	}
 	return registerWorkspace(ctx, session, folder, project)
 }
 
-func (a *analyzer) symbols(ctx context.Context, folder, project, absoluteFile, relativeFile string) (symbolList, error) {
+func (a *analyzer) symbols(ctx context.Context, folder, project, absoluteFile, relativeFile string, indexed bool) (symbolList, error) {
 	var result symbolList
-	if err := a.acquire(ctx); err != nil {
-		return result, err
-	}
-	defer func() { <-a.exclusive }()
 	session, err := a.connect(ctx)
 	if err != nil {
 		return result, errors.New("BSL LS unavailable")
 	}
 	defer session.Close()
-	if err := registerWorkspace(ctx, session, folder, project); err != nil {
-		return result, err
+	if !indexed {
+		if err := a.acquire(ctx); err != nil {
+			return result, err
+		}
+		err := registerWorkspace(ctx, session, folder, project)
+		<-a.exclusive
+		if err != nil {
+			return result, err
+		}
 	}
 	var tree struct {
 		File    string     `json:"file"`

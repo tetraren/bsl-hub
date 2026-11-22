@@ -50,6 +50,16 @@ func (a *syncAPI) removeProject(w http.ResponseWriter, r *http.Request) {
 		syncError(w, err)
 		return
 	}
+	// The marker is durable. A busy index or MCP reader can finish and the
+	// reconciliation worker will complete the deletion. Never wait for the
+	// tree while holding the receipt lock.
+	view, release := a.store.projectLocks(k)
+	defer release()
+	if !view.tree.TryLock() {
+		syncError(w, errDeleting)
+		return
+	}
+	defer view.tree.Unlock()
 	if err := a.index.finishRemoval(ctx, k); err != nil {
 		log.Printf("sync project removal will retry: %v", err)
 		syncError(w, errDeleting)
