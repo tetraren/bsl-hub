@@ -11,13 +11,10 @@ import (
 )
 
 type indexProgress struct {
-	size         indexCost
-	costRevision int64
-	cost         indexCost
-	revision     int64
-	state        string
-	failures     int
-	retryAt      time.Time
+	revision int64
+	state    string
+	failures int
+	retryAt  time.Time
 }
 
 type syncIndexer struct {
@@ -251,13 +248,7 @@ func (i *syncIndexer) reconcileProject(ctx context.Context, k syncKey, periodic 
 	}
 	now := time.Now().UTC()
 	current.IndexGeneration = generation
-	i.mu.RLock()
-	size := i.progress[k].size
-	i.mu.RUnlock()
-	if current.MeasuredSize == size {
-		peak = indexCost{max(current.Measured.Heap, peak.Heap), max(current.Measured.Native, peak.Native)}
-	}
-	current.Measured, current.MeasuredSize = peak, size
+	current.Measured = peak
 	current.Attempt = nil
 	current.Evicted = 0
 	current.IndexedAt, current.IndexedRevision = &now, state.Revision

@@ -260,15 +260,11 @@ func (a *analyzer) registerForRead(ctx context.Context, session *mcp.ClientSessi
 		if folders[folder] != "" {
 			return nil
 		}
-		cost, err := sizeIndex(ctx, folder, nil)
-		if err != nil {
-			return err
-		}
 		sample, err := a.budget.read()
 		if err != nil {
 			return errors.New(budgetMessage("metrics_unavailable"))
 		}
-		if reason := sample.decision(cost); reason != "" {
+		if reason := sample.decision(); reason != "" {
 			return errors.New(budgetMessage(reason))
 		}
 	}

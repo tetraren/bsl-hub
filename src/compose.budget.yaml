@@ -1,12 +1,13 @@
 # Apply after compose.yaml and compose.sync.yaml for the revision-indexing candidate.
 services:
   bsl:
-    mem_limit: ${BSL_CONTAINER_MEMORY:-1536m}
+    mem_limit: ${BSL_CONTAINER_MEMORY:-3g}
+    memswap_limit: ${BSL_CONTAINER_MEMORY:-3g}
     cpus: ${BSL_CONTAINER_CPUS:-1.5}
     environment:
       JAVA_TOOL_OPTIONS: "${BSL_JAVA_OPTIONS:--XX:ActiveProcessorCount=2 -Duser.home=/tmp} -javaagent:/opt/bsl-budget.jar=/run/bsl-budget/sample.json"
       # The packaged launcher supplies -Xmx4g after JAVA_TOOL_OPTIONS.
-      _JAVA_OPTIONS: "-Xmx${BSL_JAVA_HEAP:-832m}"
+      _JAVA_OPTIONS: "-Xms128m -Xmx${BSL_JAVA_HEAP:-2400m} -XX:+UseG1GC"
     volumes:
       - type: bind
         source: ${BSL_BUDGET_JAR:?build and install bsl-budget.jar}
@@ -18,7 +19,7 @@ services:
         target: /run/bsl-budget
         bind: {create_host_path: false}
   hub:
-    image: ${BSL_BUDGET_HUB_IMAGE:-bsl-sync-hub:0.4.0-dev}
+    image: ${BSL_BUDGET_HUB_IMAGE:-bsl-sync-hub:0.4.0-dev.2}
     environment:
       BSL_MEMORY_SAMPLE: /run/bsl-budget/sample.json
       BSL_MEMORY_CEILING: "${BSL_MEMORY_CEILING:-0}"

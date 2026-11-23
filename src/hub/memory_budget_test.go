@@ -16,20 +16,21 @@ import (
 
 func TestMemoryAdmission(t *testing.T) {
 	base := memorySample{Generation: "jvm", Timestamp: time.Now().UnixMilli(), Limit: 1024 * mib, Headroom: 96 * mib, Current: 928 * mib, HeapMax: 700 * mib, Committed: 500 * mib, Used: 300 * mib}
-	cost := indexCost{64 * mib, 24 * mib}
-	if got := base.decision(cost); got != "waiting_memory" {
+	if got := base.decision(); got != "waiting_memory" {
 		t.Fatal(got)
 	}
 	base.Headroom = 144 * mib
-	if base.decision(cost) != "waiting_memory" {
+	if base.decision() != "waiting_memory" {
 		t.Fatal("heap slack was counted before collection")
 	}
 	base.Reusable = 64 * mib
-	if base.decision(cost) != "" {
+	if base.decision() != "" {
 		t.Fatal("observed reusable heap was ignored")
 	}
-	if base.decision(indexCost{900 * mib, 10 * mib}) != "insufficient_memory" {
-		t.Fatal("unbuildable estimate accepted")
+	tiny := base
+	tiny.HeapMax = 24 * mib
+	if tiny.decision() != "insufficient_memory" {
+		t.Fatal("insufficient startup reserve accepted")
 	}
 	file := filepath.Join(t.TempDir(), "sample")
 	gate := memoryGate{file: file, ceiling: 800 * mib}

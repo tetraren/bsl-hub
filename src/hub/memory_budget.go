@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -82,7 +81,10 @@ type indexAttempt struct {
 	Limit, HeapMax int64
 }
 
-func (m memorySample) decision(cost indexCost) string {
+// Check the measured JVM and cgroup budgets before the next serial build.
+// File sizes do not determine the live index size.
+func (m memorySample) decision() string {
+	cost := indexCost{Heap: 32 * mib, Native: 16 * mib}
 	heapReserve := max(16*mib, m.HeapMax/12)
 	reserve := max(32*mib, m.Limit/10)
 	if cost.Heap > m.HeapMax-heapReserve || cost.Native > m.Limit-reserve || cost.Heap > m.Limit-reserve-cost.Native {
@@ -93,96 +95,6 @@ func (m memorySample) decision(cost indexCost) string {
 		return "waiting_memory"
 	}
 	return ""
-}
-
-// Initial sizing is deliberately an estimate. Pending writes may replace
-// existing files; count the last accepted version of each touched path once.
-func (i *syncIndexer) estimate(ctx context.Context, k syncKey, state syncState) (indexCost, error) {
-	i.mu.RLock()
-	cached := i.progress[k]
-	i.mu.RUnlock()
-	if cached.costRevision == state.Revision && cached.cost.Heap > 0 {
-		return cached.cost, nil
-	}
-	edited := map[string]int64{}
-	for _, id := range state.Pending {
-		if err := ctx.Err(); err != nil {
-			return indexCost{}, err
-		}
-		plan, err := i.store.readAcceptedPlan(k, id)
-		if err != nil {
-			return indexCost{}, err
-		}
-		for _, c := range plan.Changes {
-			if c.Action == "delete" {
-				edited[c.Path] = -1
-			} else {
-				edited[c.Path] = c.Size
-			}
-		}
-	}
-	folder := filepath.Join(i.store.workspaces.path, k.dir())
-	base, err := sizeIndex(ctx, folder, edited)
-	if err != nil {
-		return indexCost{}, err
-	}
-	c := indexCost{scaledEstimate(base.Heap, state.Measured.Heap, state.MeasuredSize.Heap), scaledEstimate(base.Native, state.Measured.Native, state.MeasuredSize.Native)}
-	i.mu.Lock()
-	p := i.progress[k]
-	if p.revision != state.Revision {
-		p = indexProgress{revision: state.Revision, state: "pending"}
-	}
-	p.costRevision = state.Revision
-	p.cost = c
-	p.size = base
-	i.progress[k] = p
-	i.mu.Unlock()
-	return c, nil
-}
-
-// A peak from a much larger revision must not keep a shrunken project
-// permanently out of the queue. Keep the initial cost as a lower bound.
-func scaledEstimate(current, measured, previous int64) int64 {
-	if current < previous {
-		measured = int64(float64(measured) * (float64(current) / float64(previous)))
-	}
-	return max(current, measured)
-}
-
-func sizeIndex(ctx context.Context, folder string, edited map[string]int64) (indexCost, error) {
-	var bytes, files int64
-	err := fs.WalkDir(os.DirFS(folder), ".", func(path string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if e.IsDir() || !e.Type().IsRegular() || syncFileLimit(path) == 0 {
-			return nil
-		}
-		if _, ok := edited[path]; ok {
-			return nil
-		}
-		info, err := e.Info()
-		if err != nil {
-			return err
-		}
-		files++
-		bytes += info.Size()
-		return nil
-	})
-	if err != nil {
-		return indexCost{}, err
-	}
-	for _, size := range edited {
-		if size >= 0 {
-			files++
-			bytes += size
-		}
-	}
-	// Initial calibration coefficients; subsequent samples can raise the estimate.
-	return indexCost{Heap: max(32*mib, bytes*8+files*(64<<10)), Native: max(16*mib, bytes/2+files*4096)}, nil
 }
 
 // The scheduler runs one build at a time. Sample incremental usage over
@@ -299,7 +211,7 @@ func (w admissionWait) Error() string { return string(w) }
 // registration slot accounts for changes during materialization and legacy reads.
 func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (string, indexCost, error) {
 	var sample memorySample
-	var cost, peak indexCost
+	var peak indexCost
 	var err error
 	if i.budget != nil {
 		sample, err = i.budget.read()
@@ -309,11 +221,7 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 		if a := state.Attempt; a != nil && a.Revision == state.Revision && a.Generation != sample.Generation && sample.Limit <= a.Limit && sample.HeapMax <= a.HeapMax {
 			return "", peak, admissionWait("index_interrupted")
 		}
-		cost, err = i.estimate(ctx, k, state)
-		if err != nil {
-			return "", peak, err
-		}
-		if reason := sample.decision(cost); reason != "" {
+		if reason := sample.decision(); reason != "" {
 			return "", peak, admissionWait(reason)
 		}
 	}
@@ -330,7 +238,7 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 		if err != nil || fresh.Generation != sample.Generation {
 			return admissionWait("metrics_unavailable")
 		}
-		if reason := fresh.decision(cost); reason != "" {
+		if reason := fresh.decision(); reason != "" {
 			return admissionWait(reason)
 		}
 		defer i.store.lock(k)()
@@ -368,7 +276,7 @@ func budgetMessage(status string) string {
 	case "waiting_memory":
 		return "project index is waiting for analyzer memory"
 	case "insufficient_memory":
-		return "estimated index memory exceeds the analyzer budget"
+		return "analyzer budget is below the minimum startup reserve"
 	case "metrics_unavailable":
 		return "analyzer memory measurements are unavailable"
 	case "index_interrupted":

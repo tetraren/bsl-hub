@@ -67,7 +67,6 @@ type syncStatus struct {
 }
 
 type syncState struct {
-	MeasuredSize    indexCost     `json:"measuredIndexSize,omitzero"`
 	IndexGeneration string        `json:"indexGeneration,omitempty"`
 	Measured        indexCost     `json:"measuredIndexCost,omitzero"`
 	Attempt         *indexAttempt `json:"indexAttempt,omitempty"`
