@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const hubVersion = "0.4.0-dev.2"
+const hubVersion = "0.4.6"
 
 func env(key string) string {
 	value := os.Getenv(key)
@@ -60,6 +60,10 @@ func main() {
 		endpoint: env("BSL_ENDPOINT"), exclusive: make(chan struct{}, 1),
 		client: &http.Client{Timeout: 20 * time.Second, CheckRedirect: auth.client.CheckRedirect},
 	}
+	bsl.managed, err = configureManagedAnalyzer(bsl.endpoint, bsl.client)
+	if err != nil {
+		log.Fatal(err)
+	}
 	directory := &directory{
 		api: env("CASDOOR_DIRECTORY_API"), secrets: secrets, client: auth.client, workspaces: store,
 		analyzer: bsl, wakeup: make(chan struct{}, 1),
@@ -68,6 +72,9 @@ func main() {
 	syncAPI, err := registerSync(stop, mux, store, directory, issuer)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if bsl.managed != nil && syncAPI == nil {
+		log.Fatal("managed analyzer requires Sync state")
 	}
 	tools := &toolsForWorkspace{auth: auth, directory: directory, store: store, analysis: bsl}
 	indexStopped := make(chan struct{})
@@ -97,7 +104,9 @@ func main() {
 	endpoint := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 65536,
 	})
-	mux.Handle(base.Path, auth.authorize(http.NewCrossOriginProtection().Handler(endpoint)))
+	if err := registerAnalyzerRoutes(stop, mux, base, issuer, auth, bsl.endpoint, endpoint, syncAPI); err != nil {
+		log.Fatal(err)
+	}
 	addr := os.Getenv("HUB_ADDR")
 	if addr == "" {
 		addr = ":8080"

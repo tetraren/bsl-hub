@@ -20,11 +20,12 @@ import (
 )
 
 type syncAPI struct {
-	store  *syncStore
-	auth   *guard
-	dir    *directory
-	index  *syncIndexer
-	upload chan struct{}
+	discovery http.Handler
+	store     *syncStore
+	auth      *guard
+	dir       *directory
+	index     *syncIndexer
+	upload    chan struct{}
 }
 
 func registerSync(ctx context.Context, mux *http.ServeMux, store *workspaces, dir *directory, issuer string) (*syncAPI, error) {
@@ -65,6 +66,13 @@ func registerSync(ctx context.Context, mux *http.ServeMux, store *workspaces, di
 
 func (a *syncAPI) routes(mux *http.ServeMux, base string) {
 	v1 := http.NewServeMux()
+	v1.HandleFunc("GET "+base+"/v1/list_bsl_servers", func(w http.ResponseWriter, r *http.Request) {
+		if a.discovery == nil {
+			http.Error(w, "discovery unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		a.discovery.ServeHTTP(w, r)
+	})
 	v1.HandleFunc("POST "+base+"/v1/projects", a.projects)
 	v1.HandleFunc("DELETE "+base+"/v1/projects", a.removeProject)
 	v1.HandleFunc("POST "+base+"/v1/plan", a.plan)
@@ -276,7 +284,7 @@ func (a *syncAPI) commit(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, finish := a.dir.jobs.start(r.Context(), k.owner)
 	defer finish()
-	defer a.index.signal()
+	defer a.index.signal(k)
 	defer a.store.lock(k)()
 	state, err := a.store.load(k)
 	if err != nil {

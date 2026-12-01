@@ -74,24 +74,42 @@ func (g *memoryGate) read() (memorySample, error) {
 }
 
 // Bytes of additional live heap and native allocation expected during one build.
-type indexCost struct{ Heap, Native int64 }
-type indexAttempt struct {
-	Revision       int64
-	Generation     string
-	Limit, HeapMax int64
+type indexCost struct {
+	Heap, Native         int64
+	PeakHeap, PeakCgroup int64
 }
 
-// Check the measured JVM and cgroup budgets before the next serial build.
-// File sizes do not determine the live index size.
-func (m memorySample) decision() string {
-	cost := indexCost{Heap: 32 * mib, Native: 16 * mib}
-	heapReserve := max(16*mib, m.HeapMax/12)
-	reserve := max(32*mib, m.Limit/10)
-	if cost.Heap > m.HeapMax-heapReserve || cost.Native > m.Limit-reserve || cost.Heap > m.Limit-reserve-cost.Native {
+type indexAttempt struct {
+	Revision          int64
+	Generation        string
+	Limit, HeapMax    int64
+	ControlGeneration string `json:"controlGeneration,omitempty"`
+	OperationID       string `json:"operationId,omitempty"`
+}
+
+type indexReceipt struct {
+	generation string
+	workspace  analyzerWorkspace
+	cost       indexCost
+}
+
+// The cgroup enforces its own limit, including reclaimable pages. An
+// administrator can still impose a separate admission ceiling explicitly.
+func (g *memoryGate) decision(m memorySample) string {
+	if g.ceiling > 0 && m.Current >= g.ceiling {
+		return "waiting_memory"
+	}
+	return ""
+}
+
+func (g *memoryGate) decisionFor(m memorySample, cost indexCost) string {
+	if reason := g.decision(m); reason != "" {
+		return reason
+	}
+	if cost.Heap > m.HeapMax {
 		return "insufficient_memory"
 	}
-	if cost.Heap > m.HeapMax-m.Used-heapReserve || cost.Native > m.Headroom-reserve ||
-		max(int64(0), cost.Heap-m.Reusable) > m.Headroom-reserve-cost.Native {
+	if cost.Heap > m.HeapMax-m.Used || g.ceiling > 0 && cost.Native > m.Headroom {
 		return "waiting_memory"
 	}
 	return ""
@@ -105,11 +123,13 @@ func (g *memoryGate) measure(start memorySample) func() indexCost {
 	go func() {
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
-		var peak indexCost
+		peak := indexCost{PeakHeap: start.Used, PeakCgroup: start.Current}
 		for {
 			sample, err := g.read()
 			if err == nil && sample.Generation == start.Generation {
 				heap := max(int64(0), sample.Used-start.Used)
+				peak.PeakHeap = max(peak.PeakHeap, sample.Used)
+				peak.PeakCgroup = max(peak.PeakCgroup, sample.Current)
 				peak.Heap = max(peak.Heap, heap)
 				peak.Native = max(peak.Native, sample.Current-start.Current-heap)
 			}
@@ -132,11 +152,23 @@ func (i *syncIndexer) touch(k syncKey) {
 	i.mu.Unlock()
 }
 
+// Native tools may span several workspaces and do not share an argument schema.
+func (i *syncIndexer) touchOwner(owner string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	now := time.Now()
+	for k := range i.resident {
+		if k.owner == owner {
+			i.resident[k] = now
+		}
+	}
+}
+
 func (i *syncIndexer) requestEvicted(k syncKey) {
 	i.mu.Lock()
 	i.demand[k] = true
 	i.mu.Unlock()
-	i.signal()
+	i.signal(k)
 }
 
 // Do not wait on another repository's readers or evict across users. The
@@ -159,7 +191,7 @@ func (i *syncIndexer) evictIdle(ctx context.Context, target syncKey) {
 	for _, item := range candidates {
 		if i.tryEvict(ctx, target, item.key, cutoff) {
 			i.nextEviction = time.Now().Add(5 * time.Second)
-			i.signal()
+			i.signal(item.key)
 			return
 		}
 	}
@@ -167,12 +199,11 @@ func (i *syncIndexer) evictIdle(ctx context.Context, target syncKey) {
 
 func (i *syncIndexer) tryEvict(ctx context.Context, target, k syncKey, cutoff time.Time) bool {
 	if k != target {
-		v, release := i.store.projectLocks(k)
-		defer release()
-		if !v.tree.TryLock() {
+		unlock := i.store.tryLockView(k, true)
+		if unlock == nil {
 			return false
 		}
-		defer v.tree.Unlock()
+		defer unlock()
 	}
 	i.mu.RLock()
 	last, ok := i.resident[k]
@@ -184,7 +215,9 @@ func (i *syncIndexer) tryEvict(ctx context.Context, target, k syncKey, cutoff ti
 	if err != nil || state.Deleting || state.Applying {
 		return false
 	}
-	if err := i.analyzer.unindex(ctx, filepath.Join(i.store.workspaces.path, k.dir())); err != nil {
+	release, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if err := i.analyzer.releaseWorkspace(release, k, state, filepath.Join(i.store.workspaces.path, k.dir()), false); err != nil {
 		return false
 	}
 	defer i.store.lock(k)()
@@ -207,68 +240,129 @@ type admissionWait string
 
 func (w admissionWait) Error() string { return string(w) }
 
-// The worker owns the project view. A second admission check inside the JVM
-// registration slot accounts for changes during materialization and legacy reads.
-func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (string, indexCost, error) {
+// The build worker holds the project view. Check the live budget again
+// immediately before the analyzer starts consuming it.
+func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (indexReceipt, error) {
+	var receipt indexReceipt
 	var sample memorySample
-	var peak indexCost
-	var err error
+	var stop func() indexCost
+	revision := state.publishedRevision()
+	mode := "full"
+	if state.IndexVersion == state.versionAt(k, revision) && state.IndexSnapshot != "" {
+		mode = "restore"
+	}
 	if i.budget != nil {
+		var err error
 		sample, err = i.budget.read()
 		if err != nil {
-			return "", peak, admissionWait("metrics_unavailable")
+			return receipt, admissionWait("metrics_unavailable")
 		}
-		if a := state.Attempt; a != nil && a.Revision == state.Revision && a.Generation != sample.Generation && sample.Limit <= a.Limit && sample.HeapMax <= a.HeapMax {
-			return "", peak, admissionWait("index_interrupted")
-		}
-		if reason := sample.decision(); reason != "" {
-			return "", peak, admissionWait(reason)
+		if attempt := state.Attempt; attempt != nil && attempt.Revision == revision && attempt.Generation != sample.Generation {
+			return receipt, errIndexInterrupted
 		}
 	}
-	var stop func() indexCost
-	folder := filepath.Join(i.store.workspaces.path, k.dir())
-	err = i.analyzer.refresh(ctx, folder, k.project, func() error {
-		if err := i.store.materialize(ctx, k, state.Instance, state.Pending); err != nil {
-			return err
+	before := func(control analyzerCapabilities, operation string) error {
+		if i.budget != nil {
+			fresh, err := i.budget.read()
+			if err != nil {
+				return admissionWait("metrics_unavailable")
+			}
+			if fresh.Generation != sample.Generation {
+				return errIndexInterrupted
+			}
+			if state.Attempt == nil || state.Attempt.OperationID != operation || operation == "" {
+				if reason := i.budget.decisionFor(fresh, state.ModeCosts[mode]); reason != "" {
+					return admissionWait(reason)
+				}
+			}
+			sample = fresh
 		}
-		if i.budget == nil {
-			return nil
+		if i.budget != nil || operation != "" {
+			defer i.store.lock(k)()
+			current, err := i.store.load(k)
+			if err != nil {
+				return err
+			}
+			if current.Deleting || current.Instance != state.Instance || current.publishedRevision() != revision ||
+				current.Applying || current.WritingTree {
+				return errSyncConflict
+			}
+			current.Attempt = &indexAttempt{
+				Revision: revision, Generation: sample.Generation, Limit: sample.Limit, HeapMax: sample.HeapMax,
+				ControlGeneration: control.Generation, OperationID: operation,
+			}
+			if err := i.store.save(k, current); err != nil {
+				return err
+			}
+			if i.budget != nil {
+				stop = i.budget.measure(sample)
+			}
 		}
-		fresh, err := i.budget.read()
-		if err != nil || fresh.Generation != sample.Generation {
-			return admissionWait("metrics_unavailable")
-		}
-		if reason := fresh.decision(); reason != "" {
-			return admissionWait(reason)
-		}
-		defer i.store.lock(k)()
-		current, err := i.store.load(k)
-		if err != nil {
-			return err
-		}
-		if current.Deleting || current.Instance != state.Instance {
-			return errSyncConflict
-		}
-		current.Attempt = &indexAttempt{state.Revision, fresh.Generation, fresh.Limit, fresh.HeapMax}
-		if err := i.store.save(k, current); err != nil {
-			return err
-		}
-		stop = i.budget.measure(fresh)
+		i.setProgress(k, revision, "indexing")
 		return nil
-	})
-	if stop != nil {
-		peak = stop()
 	}
-	if err != nil {
-		return "", peak, err
+
+	folder := filepath.Join(i.store.workspaces.path, k.dir())
+	var err error
+	if i.analyzer.managed != nil {
+		receipt.workspace, err = i.analyzer.managed.build(ctx, k, state, folder, i.store.indexDelta(k, state), before)
+	} else {
+		// Avoid taking down a resident workspace just to discover there is
+		// insufficient memory for a new registration.
+		if i.budget != nil {
+			if reason := i.budget.decisionFor(sample, state.ModeCosts[mode]); reason != "" {
+				return receipt, admissionWait(reason)
+			}
+		}
+		receipt.workspace.Mode = mode
+		err = i.analyzer.refresh(ctx, folder, k.project, func() error { return before(analyzerCapabilities{}, "") })
+	}
+	if stop != nil {
+		receipt.cost = stop()
 	}
 	if i.budget != nil {
-		fresh, err := i.budget.read()
-		if err != nil || fresh.Generation != sample.Generation {
-			return "", peak, admissionWait("metrics_unavailable")
+		fresh, readErr := i.budget.read()
+		if readErr == nil {
+			if fresh.Generation == sample.Generation && sample.OOMKills >= 0 && fresh.OOMKills > sample.OOMKills {
+				return receipt, errIndexMemory
+			}
+			if fresh.Generation != sample.Generation && !errors.Is(err, errIndexMemory) {
+				return receipt, errIndexInterrupted
+			}
+		} else if err == nil {
+			return receipt, admissionWait("metrics_unavailable")
 		}
 	}
-	return sample.Generation, peak, nil
+	if err != nil {
+		if i.analyzer.managed != nil && isControlWait(err, ctx) {
+			return receipt, admissionWait(controlWait(err))
+		}
+		return receipt, err
+	}
+	receipt.generation = sample.Generation
+	return receipt, nil
+}
+
+func controlWait(err error) string {
+	switch {
+	case errors.Is(err, errControlAuth):
+		return "waiting_control_auth"
+	case errors.Is(err, errControlProtocol):
+		return "waiting_control_protocol"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "waiting_control_timeout"
+	case errors.Is(err, errControlBusy), errors.Is(err, errControlRelease), errors.Is(err, errControlConflict):
+		return "waiting_workspace"
+	default:
+		return "waiting_analyzer"
+	}
+}
+
+func isControlWait(err error, ctx context.Context) bool {
+	var network interface{ Timeout() bool }
+	return errors.Is(err, errControlAuth) || errors.Is(err, errControlProtocol) ||
+		errors.Is(err, errControlBusy) || errors.Is(err, errControlRelease) || errors.Is(err, errControlConflict) ||
+		(ctx.Err() == nil && errors.As(err, &network))
 }
 
 func budgetMessage(status string) string {
@@ -280,9 +374,11 @@ func budgetMessage(status string) string {
 	case "metrics_unavailable":
 		return "analyzer memory measurements are unavailable"
 	case "index_interrupted":
-		return "analyzer restarted during this revision; waiting for a new revision or a larger budget"
+		return "analyzer restarted during registration; retry scheduled"
 	case "evicted":
 		return "project index was unloaded; reload requested"
+	case "waiting_control_auth", "waiting_control_protocol", "waiting_control_timeout", "waiting_workspace", "waiting_analyzer":
+		return "project index is waiting for its analyzer"
 	}
 	return ""
 }

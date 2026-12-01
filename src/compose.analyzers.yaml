@@ -1,0 +1,28 @@
+# Apply with compose.yaml and the site's Sync/metrics configuration.
+services:
+  bsl:
+    volumes: !override
+      - ${BSL_DISTRIBUTION:-./vendor/bsl-language-server}:/opt/bsl:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces/${BSL_ENDPOINT_OWNER:?isolated owner required}:/workspaces/${BSL_ENDPOINT_OWNER}:ro
+      - ${BSL_BUDGET_JAR:-/opt/bsl/analyzer-budget/bsl-budget.jar}:/opt/bsl-budget.jar:ro
+      - ${BSL_BUDGET_DIR:-/opt/bsl/analyzer-budget/metrics}:/run/bsl-budget
+  bsl-analyzer:
+    image: debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 1.5
+    tmpfs: ["/tmp:size=384m,mode=1777"]
+    environment: {HOME: /tmp}
+    volumes:
+      - ${BSL_ANALYZER_BINARY:?verified BSL Analyzer executable}:/app:ro
+      - ${BSL_ANALYZER_PROJECT:?isolated project directory}:/project:ro
+      - ${BSL_ANALYZER_CACHE:?private cache for this project instance}:/cache
+    entrypoint: ["/app"]
+    command: ["mcp", "serve", "--mode", "http", "--profile", "workspace", "--source-dir", "/project", "--cache-dir", "/cache", "--host", "0.0.0.0", "--port", "8021", "--allowed_hosts", "bsl-analyzer"]
+    networks: [analysis]
+    logging: {driver: json-file, options: {max-size: 8m, max-file: "2"}}

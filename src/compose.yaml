@@ -29,7 +29,7 @@ services:
     networks: [analysis]
   hub:
     <<: *defaults
-    image: ${BSL_HUB_IMAGE:-bsl-sync-hub:0.2.0}
+    image: ${BSL_HUB_IMAGE:-bsl-sync-hub:0.4.6}
     build: ./hub
     user: "65532:65532"
     read_only: true
@@ -40,7 +40,9 @@ services:
       ISSUER: ${BSL_ORIGIN:-https://myvpn.mytunnel.org}/bsl/auth/orgs/bsl
       JWKS: http://casdoor:8000/.well-known/jwks
       USERINFO: http://casdoor:8000/api/userinfo
-      BSL_ENDPOINT: http://bsl:8080/mcp
+      BSL_ENDPOINT: ${BSL_ENDPOINT:-http://bsl:8080/mcp}
+      BSL_ENDPOINT_OWNER: ${BSL_ENDPOINT_OWNER:-}
+      BSL_ALTERNATIVES: ${BSL_ALTERNATIVES:-[]}
       CASDOOR_DIRECTORY_API: http://casdoor:8000/api
       WORKSPACE_ROOT: /workspaces
     volumes:

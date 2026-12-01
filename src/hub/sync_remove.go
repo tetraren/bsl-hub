@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"path"
@@ -13,6 +12,8 @@ import (
 )
 
 var errProjectAbsent = errors.New("sync project has already been removed")
+
+const removalRetry = 300 * time.Millisecond
 
 func (a *syncAPI) removeProject(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
@@ -32,15 +33,14 @@ func (a *syncAPI) removeProject(w http.ResponseWriter, r *http.Request) {
 
 	ctx, finish := a.dir.jobs.start(r.Context(), k.owner)
 	defer finish()
-	defer a.index.signal()
-	defer a.store.lock(k)()
 	user, _ := currentIdentity(ctx)
-	err := a.store.beginRemoval(k, version, func() error {
-		if err := a.auth.check(ctx, user); err != nil {
-			return err
-		}
-		return ctx.Err()
-	})
+	if err := a.auth.check(ctx, user); err != nil {
+		syncError(w, err)
+		return
+	}
+	unlock := a.store.lock(k)
+	err := a.store.beginRemoval(k, version, ctx.Err)
+	unlock()
 	if errors.Is(err, errProjectAbsent) {
 		// A retry after a completed deletion is safe.
 		w.WriteHeader(http.StatusNoContent)
@@ -50,22 +50,39 @@ func (a *syncAPI) removeProject(w http.ResponseWriter, r *http.Request) {
 		syncError(w, err)
 		return
 	}
-	// The marker is durable. A busy index or MCP reader can finish and the
-	// reconciliation worker will complete the deletion. Never wait for the
-	// tree while holding the receipt lock.
-	view, release := a.store.projectLocks(k)
-	defer release()
-	if !view.tree.TryLock() {
-		syncError(w, errDeleting)
+	// The worker will finish the durable marker even when this connection
+	// closes. Poll only the short journal receipt, not the analyzer or tree.
+	a.index.signal(k)
+	wait, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	if a.store.removalComplete(wait, k, version) {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	defer view.tree.Unlock()
-	if err := a.index.finishRemoval(ctx, k); err != nil {
-		log.Printf("sync project removal will retry: %v", err)
-		syncError(w, errDeleting)
-		return
+	syncError(w, errDeleting)
+}
+
+func (s *syncStore) removalComplete(ctx context.Context, k syncKey, version string) bool {
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		unlock := s.lock(k)
+		state, err := s.load(k)
+		done := err == nil && state.version(k) != version
+		if errors.Is(err, fs.ErrNotExist) {
+			exists, checkErr := projectDirExists(s.workspaces.root, k)
+			done = checkErr == nil && !exists
+		}
+		unlock()
+		if done {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
 	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // A missing project is success only if no unmanaged workspace with that name exists.
@@ -97,9 +114,6 @@ func (s *syncStore) beginRemoval(k syncKey, version string, authorize func() err
 	if state.version(k) != version {
 		return errSyncConflict
 	}
-	if state.Applying {
-		return errApplying
-	}
 	if err := authorize(); err != nil {
 		return err
 	}
@@ -129,18 +143,17 @@ func projectDirExists(root *os.Root, k syncKey) (bool, error) {
 	return true, nil
 }
 
-// The caller holds the project lock. The marker remains until the index,
-// workspace and staged uploads are gone, so a restart can finish the removal.
-func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey) error {
+// The caller owns the project and owner views. Uploads and registration
+// are sealed by the durable marker while the tree and cache are removed.
+func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey, state syncState) error {
+	defer i.store.lockSource(k)()
 	if err := syncDirectory(i.store.state, k.dir()); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := i.analyzer.unindex(ctx, filepath.Join(i.store.workspaces.path, k.owner, k.project)); err != nil {
+	if err := i.analyzer.releaseWorkspace(ctx, k, state, filepath.Join(i.store.workspaces.path, k.dir()), true); err != nil {
 		return err
 	}
-	if err := i.store.removeProjectFiles(k); err != nil {
+	if err := i.store.removeProjectFiles(k, state); err != nil {
 		return err
 	}
 	i.mu.Lock()
@@ -151,7 +164,7 @@ func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey) error {
 	return nil
 }
 
-func (s *syncStore) removeProjectFiles(k syncKey) error {
+func (s *syncStore) removeProjectFiles(k syncKey, deletion syncState) error {
 	workspace := s.workspaces.root
 	exists, err := projectDirExists(workspace, k)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -178,8 +191,16 @@ func (s *syncStore) removeProjectFiles(k syncKey) error {
 			}
 		}
 	}
-	// state.json is the last remaining entry. Before its removal, both the
-	// index and the server copy have already been removed durably.
+	// The marker is the final receipt. Serialize only its removal against
+	// recreating the same name or another DELETE.
+	defer s.lock(k)()
+	current, err := s.load(k)
+	if err != nil {
+		return err
+	}
+	if !current.Deleting || current.Instance != deletion.Instance || current.Revision != deletion.Revision {
+		return errSyncConflict
+	}
 	if err := s.state.RemoveAll(k.dir()); err != nil {
 		return err
 	}

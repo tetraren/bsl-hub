@@ -41,7 +41,15 @@ for _,dest in pairs:
         shutil.copy2(dest,archive/dest.name)
 try:
     for src,dest in pairs:
-        replace(dest,src.read_bytes())
+        data = src.read_bytes()
+        if dest.name == "bsl-locations.conf" and dest.exists():
+            # The shared Casdoor installer and Sync installer own the following locations.
+            marker = b"location = /.well-known/oauth-authorization-server/bsl/auth/orgs/bsl {"
+            previous = dest.read_bytes()
+            if previous.count(marker) != 1 or data.count(marker) != 1:
+                raise RuntimeError("cannot identify the existing shared OAuth locations")
+            data = data.split(marker)[0] + marker + previous.split(marker)[1]
+        replace(dest,data)
     if directive not in config:
         replace(site,config.replace(marker,marker+"\n"+directive).encode())
     subprocess.run(["nginx","-t"],check=True)

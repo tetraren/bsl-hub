@@ -153,6 +153,7 @@ func (s *syncStore) create(k syncKey) (syncState, bool, error) {
 		return empty, false, err
 	}
 	empty.Instance = rand.Text()
+	empty.HubCreated = true
 	if err := s.save(k, empty); err != nil {
 		return empty, false, err
 	}
@@ -305,6 +306,11 @@ func (s *syncStore) lookupTargets(ctx context.Context, k syncKey, state syncStat
 			continue
 		case change.Action == "add":
 			return nil, errSyncConflict
+		case entry != nil && change.Action == "modify":
+			if change.PreviousSHA256 != "" && entry.SHA256 != change.PreviousSHA256 {
+				return nil, errSyncConflict
+			}
+			change.PreviousSHA256 = entry.SHA256
 		}
 		changed = append(changed, change)
 	}
@@ -472,6 +478,9 @@ func (s *syncStore) prepareCommit(ctx context.Context, k syncKey, state syncStat
 	if len(checked) != len(p.Changes) {
 		return errSyncConflict
 	}
+	// Upgrade older staged plans in memory. accept saves these hashes
+	// with the same plan ID and the already verified file slots.
+	p.Changes = checked
 	for i, change := range p.Changes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -493,6 +502,7 @@ func (s *syncStore) prepareCommit(ctx context.Context, k syncKey, state syncStat
 // Once Applying is durable, replay is mandatory even if the connection disappears.
 // Staging stays intact until all replacements and the new revision are durable.
 func (s *syncStore) publish(k syncKey, state syncState) (syncState, error) {
+	defer s.lockSource(k)()
 	if !state.Applying || state.Plan == nil {
 		return state, errors.New("missing publication journal")
 	}

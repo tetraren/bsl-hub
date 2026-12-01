@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"path"
+	"slices"
 	"sync"
 )
 
@@ -48,12 +50,33 @@ func (s *syncStore) readAcceptedPlan(k syncKey, id string) (syncPlan, error) {
 // Apply only the pinned prefix. Each batch is replayable after interruption.
 // A later commit extends the tail and cannot change the bytes consumed here.
 func (s *syncStore) materialize(ctx context.Context, k syncKey, instance string, ids []string) error {
+	defer s.lockSource(k)()
 	repo, err := s.openProject(k)
 	if err != nil {
 		return err
 	}
 	defer repo.Close()
-	for _, id := range ids {
+	if len(ids) == 0 {
+		return nil
+	}
+	unlock := s.lock(k)
+	current, err := s.load(k)
+	if err == nil && (current.Instance != instance || current.Deleting) {
+		err = errSyncConflict
+	}
+	if err == nil && (len(current.Pending) < len(ids) || !slices.Equal(current.Pending[:len(ids)], ids)) {
+		err = errSyncConflict
+	}
+	if err == nil {
+		current.WritingTree = true
+		err = s.save(k, current)
+	}
+	first := current.publishedRevision() + 1
+	unlock()
+	if err != nil {
+		return err
+	}
+	for n, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -69,6 +92,10 @@ func (s *syncStore) materialize(ctx context.Context, k syncKey, instance string,
 				return err
 			}
 		}
+		target := first + int64(n)
+		if err := s.recordDelta(k, current, target, p); err != nil {
+			return err
+		}
 		// Upload reads the durable overlay while these paths are being replaced.
 		// Drop it only after every replacement and its parent directory were synced.
 		unlock := s.lock(k)
@@ -78,6 +105,7 @@ func (s *syncStore) materialize(ctx context.Context, k syncKey, instance string,
 				err = errSyncConflict
 			} else {
 				state.Pending = state.Pending[1:]
+				state.WritingTree = n+1 < len(ids)
 				err = s.save(k, state)
 			}
 		}
@@ -88,6 +116,11 @@ func (s *syncStore) materialize(ctx context.Context, k syncKey, instance string,
 		// The journal prefix was durably removed. Periodic cleanup retries
 		// any deletion interrupted here.
 		_ = s.state.RemoveAll(stageDir(k, id))
+		if target%maxIndexDeltaBatches == 0 || n+1 == len(ids) {
+			if err := s.expireDelta(k, target); err != nil {
+				log.Printf("sync delta cleanup project=%s: %v", k.project, err)
+			}
+		}
 	}
 	return nil
 }
@@ -95,9 +128,10 @@ func (s *syncStore) materialize(ctx context.Context, k syncKey, instance string,
 // Each project has a separate lease on its analyzer tree. Receiving and
 // confirming upload plans never acquires this lease.
 type projectView struct {
-	tree  sync.RWMutex
-	state sync.Mutex
-	refs  int
+	tree   sync.RWMutex
+	source sync.RWMutex
+	state  sync.Mutex
+	refs   int
 }
 
 func (s *syncStore) projectLocks(k syncKey) (*projectView, func()) {
@@ -129,9 +163,40 @@ func (s *syncStore) lock(k syncKey) func() {
 }
 
 func (s *syncStore) lockView(k syncKey) func() {
+	// Native MCP calls can traverse all folders of an owner in one request.
+	scope, releaseScope := s.projectLocks(syncKey{owner: k.owner})
+	scope.tree.Lock()
 	v, release := s.projectLocks(k)
 	v.tree.Lock()
-	return func() { v.tree.Unlock(); release() }
+	return func() { v.tree.Unlock(); release(); scope.tree.Unlock(); releaseScope() }
+}
+
+// A busy build or reader must not hold up the publication queue. The next
+// project can proceed while this one waits for its own view.
+func (s *syncStore) tryLockView(k syncKey, ownerScope bool) func() {
+	unlockOwner := func() {}
+	if ownerScope {
+		scope, release := s.projectLocks(syncKey{owner: k.owner})
+		if !scope.tree.TryLock() {
+			release()
+			return nil
+		}
+		unlockOwner = func() { scope.tree.Unlock(); release() }
+	}
+	v, release := s.projectLocks(k)
+	if !v.tree.TryLock() {
+		release()
+		unlockOwner()
+		return nil
+	}
+	return func() { v.tree.Unlock(); release(); unlockOwner() }
+}
+
+// A pinned alternative reads the published files independently of the Java index.
+func (s *syncStore) lockSource(k syncKey) func() {
+	v, release := s.projectLocks(k)
+	v.source.Lock()
+	return func() { v.source.Unlock(); release() }
 }
 
 func (s *syncStore) tryReadView(k syncKey) func() {

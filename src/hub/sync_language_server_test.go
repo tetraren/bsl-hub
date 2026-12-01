@@ -109,7 +109,7 @@ func TestRevisionIndexWithLanguageServer(t *testing.T) {
 	}
 	submit(0, "add", "ПерваяВерсия")
 	done := make(chan struct{})
-	go func() { defer close(done); idx.reconcileProject(ctx, key, false, nil) }()
+	go func() { defer close(done); idx.reconcileNow(ctx, key, false, nil) }()
 	defer func() { cancel(); <-done }()
 	select {
 	case <-observer.written:
@@ -139,6 +139,6 @@ func TestRevisionIndexWithLanguageServer(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	idx.reconcileProject(ctx, key, false, nil)
+	idx.reconcileNow(ctx, key, false, nil)
 	check(2, "НоваяВерсия")
 }

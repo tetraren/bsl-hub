@@ -47,12 +47,13 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 		Name string `json:"name"`
 	}
 	var indexURI string
+	var registrationFailure string
 	var mu sync.Mutex
 	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	mcp.AddTool(service, &mcp.Tool{Name: "list_workspace_folders"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, listed, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		result := listed{}
+		result := listed{Folders: []folder{}}
 		if indexURI != "" {
 			result.Folders = []folder{{indexURI}}
 		}
@@ -71,6 +72,12 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	const module = "src/Module.bsl"
 	const initial = "Процедура Первая()\nКонецПроцедуры"
 	mcp.AddTool(service, &mcp.Tool{Name: "register_workspace_folder"}, func(ctx context.Context, _ *mcp.CallToolRequest, in registration) (*mcp.CallToolResult, added, error) {
+		mu.Lock()
+		failure := registrationFailure
+		mu.Unlock()
+		if failure != "" {
+			return nil, added{}, errors.New(failure)
+		}
 		var firstErr error
 		first.Do(func() {
 			name := filepath.Join(in.Path, module)
@@ -122,9 +129,9 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return service }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	analyzer := &analyzer{client: server.Client(), endpoint: server.URL + "/mcp", exclusive: make(chan struct{}, 1)}
+	backend := &analyzer{client: server.Client(), endpoint: server.URL + "/mcp", exclusive: make(chan struct{}, 1)}
 	dir := &directory{}
-	api := &syncAPI{store: accepted, dir: dir, auth: &guard{client: server.Client(), userinfo: server.URL + "/userinfo"}, upload: make(chan struct{}, 4), index: newSyncIndexer(accepted, analyzer, &dir.jobs)}
+	api := &syncAPI{store: accepted, dir: dir, auth: &guard{client: server.Client(), userinfo: server.URL + "/userinfo"}, upload: make(chan struct{}, 4), index: newSyncIndexer(accepted, backend, &dir.jobs)}
 	digest := func(v string) string { return hexDigest(sha256.Sum256([]byte(v))) }
 	type edit struct{ name, action, value string }
 	request := func(method, target string, h http.HandlerFunc, body []byte, want int) []byte {
@@ -199,16 +206,31 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	if err != nil || time.Until(st.IndexAfter) <= 0 {
 		t.Fatal("single commit did not start quiet period", err)
 	}
-	if _, ready := api.index.nextRevision(t.Context(), k, false, nil); ready {
-		t.Fatal("indexing was admitted before the quiet period")
+	unavailable := &analyzer{client: server.Client(), endpoint: server.URL + "/offline", exclusive: make(chan struct{}, 1)}
+	blocked := newSyncIndexer(accepted, unavailable, &dir.jobs)
+	blocked.setActive(map[string]bool{k.owner: true})
+	blocked.reconcileNow(t.Context(), k, false, nil)
+	st, err = accepted.load(k)
+	if err != nil || len(st.Pending) != 1 || blocked.status(k, st).PublicationState != "waiting_workspace" {
+		t.Fatalf("lost publication before confirming workspace release: %+v, %v", st, err)
 	}
+	api.index.budget = &memoryGate{file: filepath.Join(t.TempDir(), "missing-metrics")}
+	api.index.reconcileNow(t.Context(), k, false, nil)
+	st, err = accepted.load(k)
+	if err != nil || st.publishedRevision() != 1 || len(st.Pending) != 0 || st.IndexedRevision != 0 {
+		t.Fatalf("publication during the index quiet period without JVM metrics: %+v, %v", st, err)
+	}
+	api.index.budget = nil
 	st.IndexAfter = time.Now().Add(-time.Second)
 	if err := accepted.save(k, st); err != nil {
 		t.Fatal(err)
 	}
-	go func() { defer close(done); api.index.reconcileProject(t.Context(), k, false, nil) }()
+	go func() { defer close(done); api.index.reconcileNow(t.Context(), k, false, nil) }()
 	select {
 	case <-ready:
+		if s := api.index.status(k, st); !s.Indexing || s.IndexState != "pending" {
+			t.Fatalf("missing active registration: %+v", s)
+		}
 	case <-done:
 		t.Fatal("indexing never reached the analyzer")
 	case <-time.After(5 * time.Second):
@@ -232,16 +254,51 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	}
 	// A fresh store and worker have only the durable journal and analyzer workspace.
 	reopened := openTestStore(t, accepted.workspaces.path, accepted.state.Name())
-	worker := newSyncIndexer(reopened, analyzer, &dir.jobs)
+	worker := newSyncIndexer(reopened, backend, &dir.jobs)
 	worker.setActive(map[string]bool{k.owner: true})
-	if _, ready := worker.nextRevision(t.Context(), k, false, nil); ready || !worker.nextWake.Equal(st.IndexAfter) {
-		t.Fatal("restart did not preserve the quiet period")
+	status := worker.status(k, st)
+	if status.Revision != 3 || status.PublishedRevision != 1 || status.IndexedRevision != 1 || status.PublicationState != "pending" {
+		t.Fatalf("accepted prefix after restart: %+v", status)
 	}
+	// Replay an interruption after one replacement but before its journal entry
+	// was removed. The last fully published revision is still 1.
+	p, err := reopened.readAcceptedPlan(k, st.Pending[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := reopened.openProject(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = reopened.applyChange(repo, k, p, 0, p.Changes[0])
+	repo.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.WritingTree = true
 	st.IndexAfter = time.Now().Add(-time.Second)
 	if err := reopened.save(k, st); err != nil {
 		t.Fatal(err)
 	}
-	worker.reconcileProject(t.Context(), k, true, nil)
+	file := filepath.Join(t.TempDir(), "sample.json")
+	sample := memorySample{Generation: "jvm", Timestamp: time.Now().UnixMilli(), Limit: 1024 * mib, Current: 1000 * mib, Headroom: 24 * mib, HeapMax: 700 * mib}
+	data, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	worker.budget = &memoryGate{file: file, ceiling: sample.Current}
+	worker.reconcileNow(t.Context(), k, true, nil)
+	st, err = reopened.load(k)
+	status = worker.status(k, st)
+	if err != nil || status.PublishedRevision != 3 || status.PublishedVersion != status.Version ||
+		status.IndexedRevision != 1 || status.IndexState != "waiting_memory" || status.PublicationState != "ready" || len(st.Pending) != 0 {
+		t.Fatalf("published under memory pressure: %+v, %v", status, err)
+	}
+	worker.budget = nil
+	worker.reconcileNow(t.Context(), k, false, nil)
 	st, err = reopened.load(k)
 	if err != nil || len(st.Pending) != 0 || st.IndexedRevision != 3 || worker.status(k, st).IndexState != "ready" {
 		t.Fatalf("recovery: %+v, %v", st, err)
@@ -254,6 +311,43 @@ func TestCommitDuringWorkspaceIndexing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(reopened.workspaces.path, k.dir(), "Meta.xml")); !os.IsNotExist(err) {
 		t.Fatalf("missing deletion: %v", err)
+	}
+
+	// A lost workspace forces another registration of the same revision.
+	// Restart the Hub worker between attempts to exercise the durable schedule.
+	mu.Lock()
+	indexURI, registrationFailure = "", "java.lang.OutOfMemoryError: Java heap space"
+	mu.Unlock()
+	for n, reason := range []string{"out_of_memory", "registration"} {
+		worker = newSyncIndexer(reopened, backend, &dir.jobs)
+		worker.setActive(map[string]bool{k.owner: true})
+		worker.reconcileNow(t.Context(), k, true, nil)
+		st, err = reopened.load(k)
+		if err != nil || len(st.IndexFailures) != n+1 {
+			t.Fatalf("missing failure receipt: %+v, %v", st, err)
+		}
+		f := st.IndexFailures[n]
+		if f.ID != int64(n+1) || f.Reason != reason || st.retryDue().Sub(f.At) != time.Duration(20<<n)*time.Second {
+			t.Fatalf("incorrect failure or retry: %+v", st)
+		}
+		if _, ready := worker.nextRevision(t.Context(), k, false, nil); ready {
+			t.Fatal("retried before the scheduled time")
+		}
+		st.IndexRetryAt = time.Now().Add(-time.Second)
+		if err := reopened.save(k, st); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		registrationFailure = "workspace unavailable"
+		mu.Unlock()
+	}
+	mu.Lock()
+	registrationFailure = ""
+	mu.Unlock()
+	worker.reconcileNow(t.Context(), k, true, nil)
+	st, err = reopened.load(k)
+	if err != nil || !st.IndexRetryAt.IsZero() || st.ConsecutiveFailures != 0 || len(st.IndexFailures) != 2 || worker.status(k, st).IndexState != "ready" {
+		t.Fatalf("retry did not recover: %+v, %v", st, err)
 	}
 }
 
@@ -291,7 +385,7 @@ func TestInterruptedBulkTransferIndexesLastReceiptAfterIdle(t *testing.T) {
 	}
 	worker := newSyncIndexer(store, nil, &runningJobs{})
 	worker.setActive(map[string]bool{k.owner: true})
-	if _, ready := worker.nextRevision(t.Context(), k, false, nil); ready || !worker.nextWake.After(time.Now()) {
+	if _, ready := worker.nextRevision(t.Context(), k, false, nil); ready || !worker.scheduled[k].due.After(time.Now()) {
 		t.Fatal("new bytes did not extend the idle period")
 	}
 	name := filepath.Join(store.state.Name(), stageFile(k, p.PlanID, 0))

@@ -19,7 +19,7 @@ services:
         target: /run/bsl-budget
         bind: {create_host_path: false}
   hub:
-    image: ${BSL_BUDGET_HUB_IMAGE:-bsl-sync-hub:0.4.0-dev.2}
+    image: ${BSL_BUDGET_HUB_IMAGE:-bsl-sync-hub:0.4.6}
     environment:
       BSL_MEMORY_SAMPLE: /run/bsl-budget/sample.json
       BSL_MEMORY_CEILING: "${BSL_MEMORY_CEILING:-0}"

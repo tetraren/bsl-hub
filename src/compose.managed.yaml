@@ -1,0 +1,42 @@
+# Apply after compose.yaml, compose.sync.yaml and compose.budget.yaml.
+services:
+  bsl:
+    image: ${BSL_MANAGED_JAVA_IMAGE:?pin the Temurin image for the pilot}
+    entrypoint: ["java", "-jar", "/opt/bsllsmod.jar"]
+    command: ["mcp", "--protocol", "streamable", "--hub-managed", "--server.port=8080"]
+    environment:
+      BSL_HUB_WORKSPACE_ROOT: /workspaces
+      BSL_HUB_CACHE_ROOT: /hub-cache
+      BSL_HUB_CONTROL_TOKEN_FILE: /run/bsl-hub-control-token
+    mem_limit: ${BSL_CONTAINER_MEMORY:-3g}
+    memswap_limit: ${BSL_CONTAINER_MEMORY:-3g}
+    cpus: ${BSL_CONTAINER_CPUS:-2.5}
+    volumes:
+      - type: bind
+        source: ${BSL_MANAGED_JAR:?absolute path to the versioned try2 JAR}
+        target: /opt/bsllsmod.jar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${BSL_MANAGED_CACHE_DIR:?dedicated snapshot directory writable by UID 65532}
+        target: /hub-cache
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${BSL_MANAGED_TOKEN_FILE:?service credential readable by UID 65532}
+        target: /run/bsl-hub-control-token
+        read_only: true
+        bind: {create_host_path: false}
+
+  hub:
+    image: ${BSL_MANAGED_HUB_IMAGE:-bsl-sync-hub:0.4.6}
+    environment:
+      BSL_ENDPOINT: http://bsl:8080/mcp
+      BSL_HUB_CONTROL_URL: http://bsl:8080/_hub/v1
+      BSL_HUB_CONTROL_TOKEN_FILE: /run/bsl-hub-control-token
+      BSL_HUB_EXCLUSIVE_SYNC_ROOT: "${BSL_HUB_EXCLUSIVE_SYNC_ROOT:-}"
+    volumes:
+      - type: bind
+        source: ${BSL_MANAGED_TOKEN_FILE}
+        target: /run/bsl-hub-control-token
+        read_only: true
+        bind: {create_host_path: false}

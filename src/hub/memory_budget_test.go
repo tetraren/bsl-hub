@@ -16,21 +16,9 @@ import (
 
 func TestMemoryAdmission(t *testing.T) {
 	base := memorySample{Generation: "jvm", Timestamp: time.Now().UnixMilli(), Limit: 1024 * mib, Headroom: 96 * mib, Current: 928 * mib, HeapMax: 700 * mib, Committed: 500 * mib, Used: 300 * mib}
-	if got := base.decision(); got != "waiting_memory" {
-		t.Fatal(got)
-	}
-	base.Headroom = 144 * mib
-	if base.decision() != "waiting_memory" {
-		t.Fatal("heap slack was counted before collection")
-	}
-	base.Reusable = 64 * mib
-	if base.decision() != "" {
-		t.Fatal("observed reusable heap was ignored")
-	}
-	tiny := base
-	tiny.HeapMax = 24 * mib
-	if tiny.decision() != "insufficient_memory" {
-		t.Fatal("insufficient startup reserve accepted")
+	base.Headroom = 0
+	if got := (&memoryGate{}).decision(base); got != "" {
+		t.Fatal("a full cgroup blocked serial registration", got)
 	}
 	file := filepath.Join(t.TempDir(), "sample")
 	gate := memoryGate{file: file, ceiling: 800 * mib}
@@ -43,7 +31,7 @@ func TestMemoryAdmission(t *testing.T) {
 	}
 	put()
 	m, err := gate.read()
-	if err != nil || m.Headroom != 0 || m.Limit != 800*mib {
+	if err != nil || m.Headroom != 0 || m.Limit != 800*mib || gate.decision(m) != "waiting_memory" {
 		t.Fatalf("%+v %v", m, err)
 	}
 	base.Timestamp = time.Now().Add(-time.Minute).UnixMilli()
@@ -66,9 +54,29 @@ func TestMemoryAdmission(t *testing.T) {
 	base.Generation = "replacement"
 	put()
 	worker := syncIndexer{budget: &gate}
-	interrupted := syncState{Revision: 3, Attempt: &indexAttempt{3, "previous", base.Limit, base.HeapMax}}
-	if _, _, err := worker.rebuild(t.Context(), syncKey{}, interrupted); err != admissionWait("index_interrupted") {
+	interrupted := syncState{Revision: 3, Attempt: &indexAttempt{Revision: 3, Generation: "previous", Limit: base.Limit, HeapMax: base.HeapMax}}
+	if _, err := worker.rebuild(t.Context(), syncKey{}, interrupted); err != errIndexInterrupted {
 		t.Fatalf("unfinished revision retried on replacement JVM: %v", err)
+	}
+}
+
+func TestIndexRetrySchedule(t *testing.T) {
+	s := syncState{Revision: 698}
+	now := time.Now().UTC()
+	for n, seconds := range []int{20, 40, 80, 160, 320, 640, 1200, 1200} {
+		s.recordIndexFailure(698, "out_of_memory", now)
+		if s.retryDue().Sub(now) != time.Duration(seconds)*time.Second || s.IndexFailures[n].ID != int64(n+1) {
+			t.Fatal(s)
+		}
+		now = s.retryDue()
+	}
+	s.Revision++
+	if !s.retryDue().IsZero() {
+		t.Fatal("old failure delayed a new revision")
+	}
+	s.recordIndexFailure(699, "timeout", now)
+	if s.retryDue().Sub(now) != 20*time.Second || s.IndexFailures[8].Reason != "timeout" {
+		t.Fatal(s)
 	}
 }
 
@@ -202,7 +210,7 @@ func TestTwoTestBSLRepositories(t *testing.T) {
 		}
 	}
 	full := sample("start")
-	idx.reconcileProject(ctx, a, false, nil)
+	idx.reconcileNow(ctx, a, false, nil)
 	if status(a) != "ready" {
 		t.Fatalf("initial A: %s", status(a))
 	}
@@ -217,26 +225,26 @@ func TestTwoTestBSLRepositories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx.reconcileProject(ctx, b, false, nil)
+	idx.reconcileNow(ctx, b, false, nil)
 	during := status(b)
 	checkSymbols(a)
 	lease()
 	if during != "waiting_memory" || status(a) != "ready" || state(b).IndexedRevision != 0 {
 		t.Fatalf("A=%s B=%s", status(a), during)
 	}
-	idx.reconcileProject(ctx, b, false, nil)
+	idx.reconcileNow(ctx, b, false, nil)
 	if status(a) != "evicted" || status(b) != "waiting_memory" {
 		t.Fatalf("after lease: A=%s B=%s", status(a), status(b))
 	}
 	time.Sleep(time.Second)
 	sample("A unloaded; policy ceiling still active")
-	idx.reconcileProject(ctx, b, false, nil)
+	idx.reconcileNow(ctx, b, false, nil)
 	if status(b) != "waiting_memory" {
 		t.Fatal("index admitted without observed headroom")
 	}
 	// Restore the original budget and check recovery of both existing receipts.
 	gate.ceiling = 0
-	idx.reconcileProject(ctx, b, false, nil)
+	idx.reconcileNow(ctx, b, false, nil)
 	if status(b) != "ready" || status(a) != "evicted" {
 		t.Fatalf("after restoring budget: A=%s B=%s", status(a), status(b))
 	}
@@ -248,14 +256,14 @@ func TestTwoTestBSLRepositories(t *testing.T) {
 	idx.budget = gate
 	idx.setActive(map[string]bool{owner: true})
 	tools.index = idx
-	idx.reconcile(ctx, true)
+	idx.reconcileAllNow(ctx)
 	if status(a) != "evicted" || status(b) != "ready" || before == nil || !state(b).IndexedAt.Equal(*before) {
 		t.Fatal("Hub recovery did not preserve the ready and evicted projects")
 	}
 	if _, _, err := tools.lockReadable(owner, a.project, true); err == nil {
 		t.Fatal("evicted A unexpectedly readable")
 	}
-	idx.reconcileProject(ctx, a, false, nil)
+	idx.reconcileNow(ctx, a, false, nil)
 	if status(a) != "ready" || state(a).Revision != 1 || state(b).Revision != 1 {
 		t.Fatal("MCP demand did not restore A or receipts changed")
 	}

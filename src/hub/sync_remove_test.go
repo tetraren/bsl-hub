@@ -124,7 +124,7 @@ func TestRemoveProjectResumesAndLeavesOtherWorkspacesIntact(t *testing.T) {
 	store = openTestStore(t, workspacePath, statePath)
 	index = newSyncIndexer(store, analysis, &directory.jobs)
 	api.store, api.index = store, index
-	index.reconcileProject(t.Context(), key, false, nil)
+	index.reconcileNow(t.Context(), key, false, nil)
 	for _, path := range []string{folder, filepath.Join(statePath, key.dir())} {
 		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("project data remains after recovery: %s: %v", path, err)
@@ -163,6 +163,8 @@ func TestRemoveProjectResumesAndLeavesOtherWorkspacesIntact(t *testing.T) {
 		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &remote) != nil || remote.Version == "" {
 			t.Fatalf("missing manifest status: %s", res.Body)
 		}
+		deleteRequest(key.owner, key.project, key.owner, remote.Version, http.StatusServiceUnavailable)
+		index.reconcileNow(t.Context(), key, false, nil)
 		deleteRequest(key.owner, key.project, key.owner, remote.Version, http.StatusNoContent)
 		if _, err := store.load(key); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("manifest still present: %v", err)

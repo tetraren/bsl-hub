@@ -54,30 +54,47 @@ type planResult struct {
 }
 
 type syncStatus struct {
-	Project                  string     `json:"project"`
-	Owner                    string     `json:"owner"`
-	Version                  string     `json:"version"`
-	Revision                 int64      `json:"revision"`
-	LastPlanID               string     `json:"lastPlanId,omitempty"`
-	SyncState                string     `json:"syncState"`
-	IndexState               string     `json:"indexState"`
-	IndexedRevision          int64      `json:"indexedRevision"`
-	IndexedAt                *time.Time `json:"indexedAt,omitempty"`
-	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
+	Indexing                 bool           `json:"indexing,omitempty"`
+	IndexFailures            []indexFailure `json:"indexFailures,omitempty"`
+	IndexRetryAt             time.Time      `json:"indexRetryAt,omitzero"`
+	Project                  string         `json:"project"`
+	Owner                    string         `json:"owner"`
+	Version                  string         `json:"version"`
+	Revision                 int64          `json:"revision"`
+	PublishedRevision        int64          `json:"publishedRevision"`
+	PublishedVersion         string         `json:"publishedVersion"`
+	PublicationState         string         `json:"publicationState"`
+	LastPlanID               string         `json:"lastPlanId,omitempty"`
+	SyncState                string         `json:"syncState"`
+	IndexState               string         `json:"indexState"`
+	IndexedRevision          int64          `json:"indexedRevision"`
+	IndexedAt                *time.Time     `json:"indexedAt,omitempty"`
+	AnalyzerMemoryLimitBytes int64          `json:"analyzerMemoryLimitBytes,omitempty"`
+	AnalyzerWaitReason       string         `json:"analyzerWaitReason,omitempty"`
 }
 
 type syncState struct {
-	IndexGeneration string        `json:"indexGeneration,omitempty"`
-	Measured        indexCost     `json:"measuredIndexCost,omitzero"`
-	Attempt         *indexAttempt `json:"indexAttempt,omitempty"`
-	Evicted         int64         `json:"evictedRevision,omitempty"`
-	Instance        string        `json:"instance,omitempty"`
-	Deleting        bool          `json:"deleting,omitempty"`
-	Revision        int64         `json:"revision"`
-	LastPlanID      string        `json:"lastPlanId,omitempty"`
-	Plan            *syncPlan     `json:"plan,omitempty"`
-	Applying        bool          `json:"applying,omitempty"`
-	IndexAfter      time.Time     `json:"indexAfter,omitzero"`
+	IndexFailures       []indexFailure       `json:"indexFailures,omitempty"`
+	IndexRetryAt        time.Time            `json:"indexRetryAt,omitzero"`
+	ConsecutiveFailures int                  `json:"consecutiveIndexFailures,omitempty"`
+	IndexGeneration     string               `json:"indexGeneration,omitempty"`
+	ControlGeneration   string               `json:"indexControlGeneration,omitempty"`
+	IndexVersion        string               `json:"indexVersion,omitempty"`
+	IndexSnapshot       string               `json:"indexSnapshot,omitempty"`
+	IndexMode           string               `json:"indexMode,omitempty"`
+	ModeCosts           map[string]indexCost `json:"indexModeCosts,omitempty"`
+	Measured            indexCost            `json:"measuredIndexCost,omitzero"`
+	Attempt             *indexAttempt        `json:"indexAttempt,omitempty"`
+	Evicted             int64                `json:"evictedRevision,omitempty"`
+	Instance            string               `json:"instance,omitempty"`
+	HubCreated          bool                 `json:"hubCreated,omitempty"`
+	Deleting            bool                 `json:"deleting,omitempty"`
+	Revision            int64                `json:"revision"`
+	LastPlanID          string               `json:"lastPlanId,omitempty"`
+	Plan                *syncPlan            `json:"plan,omitempty"`
+	Applying            bool                 `json:"applying,omitempty"`
+	WritingTree         bool                 `json:"writingTree,omitempty"`
+	IndexAfter          time.Time            `json:"indexAfter,omitzero"`
 	// Pending contains durable plan IDs in commit order. Older states have a fully materialized workspace.
 	Pending                  []string   `json:"pendingPublications,omitempty"`
 	IndexedRevision          int64      `json:"indexedRevision,omitempty"`
@@ -86,7 +103,17 @@ type syncState struct {
 }
 
 func (s syncState) version(k syncKey) string {
-	value := k.dir() + "/" + s.Instance + "/" + strconv.FormatInt(s.Revision, 10)
+	return s.versionAt(k, s.Revision)
+}
+
+// Each accepted revision appends one plan ID. Materialization removes it
+// only after every file and its directory entry are durable.
+func (s syncState) publishedRevision() int64 {
+	return s.Revision - int64(len(s.Pending))
+}
+
+func (s syncState) versionAt(k syncKey, revision int64) string {
+	value := k.dir() + "/" + s.Instance + "/" + strconv.FormatInt(revision, 10)
 	return hexDigest(sha256.Sum256([]byte(value)))
 }
 
@@ -97,15 +124,38 @@ func (k syncKey) valid() bool {
 	return subjectPattern.MatchString(k.owner) && projectPattern.MatchString(k.project)
 }
 
+func edtDescriptor(name string) bool {
+	return name == ".project" || name == ".settings/org.eclipse.core.resources.prefs"
+}
+
 func syncFileLimit(name string) int64 {
+	if edtDescriptor(name) || strings.EqualFold(name, "DT-INF/PROJECT.PMF") {
+		return maxXMLBytes
+	}
 	base := strings.ToLower(path.Base(name))
 	extension := path.Ext(base)
 	if strings.HasSuffix(strings.TrimSuffix(base, extension), ".dt") {
 		return 0
 	}
 	switch extension {
+	case "":
+		// EDT template payloads can contain extensionless images in _files.
+		parts := strings.Split(strings.ToLower(name), "/")
+		if len(parts) >= 7 && parts[0] == "src" {
+			for i := 1; i+3 < len(parts); i++ {
+				if parts[i] == "templates" && parts[i+2] == "_files" {
+					return maxXMLBytes
+				}
+			}
+		}
+		return 0
 	case ".bsl":
 		return maxModuleBytes
+	case ".mdo", ".form", ".cmi", ".cai", ".rights", ".dcss", ".dcs", ".dcssca", ".dcsat", ".xdto", ".schedule", ".mxlx", ".scheme", ".chart", ".aindex", ".wsdl", ".xsd", ".hpwa", ".style", ".scc", ".distr", ".htmldoc", ".addin", ".html", ".zip", ".png", ".txt", ".bin", ".svg", ".bmp", ".jpg", ".gif", ".ico":
+		if strings.HasPrefix(strings.ToLower(name), "src/") {
+			return maxXMLBytes
+		}
+		return 0
 	case ".xml":
 		return maxXMLBytes
 	default:
@@ -117,6 +167,9 @@ func validSyncPath(name string) bool {
 	if len(name) > 800 || !fs.ValidPath(name) || syncFileLimit(name) == 0 ||
 		strings.ContainsAny(name, `\:<>"|?*`) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return false
+	}
+	if edtDescriptor(name) {
+		return true
 	}
 	parts := strings.Split(name, "/")
 	if len(parts) > 40 {

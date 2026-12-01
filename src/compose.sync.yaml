@@ -1,7 +1,7 @@
 # Applied together with compose.yaml on the sync-enabled Hub.
 services:
   hub:
-    image: "${BSL_SYNC_HUB_IMAGE:-bsl-sync-hub:0.3.5}"
+    image: "${BSL_SYNC_HUB_IMAGE:-bsl-sync-hub:0.4.6}"
     environment:
       SYNC_CLIENT_ID: "${BSL_SYNC_CLIENT_ID:?register the dedicated public Casdoor client}"
       SYNC_RESOURCE: "${BSL_ORIGIN:-https://myvpn.mytunnel.org}/sync"
