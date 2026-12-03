@@ -60,6 +60,9 @@ type analyzerWorkspace struct {
 	Documents        int    `json:"documents"`
 	DocumentsRead    int    `json:"documentsRead"`
 	SnapshotBytes    int64  `json:"snapshotBytes"`
+	Stage            string `json:"stage"`
+	StageCurrent     int    `json:"stageCurrent"`
+	StageTotal       int    `json:"stageTotal"`
 }
 
 func configureManagedAnalyzer(endpoint string, client *http.Client) (*managedAnalyzer, error) {

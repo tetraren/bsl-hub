@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const hubVersion = "0.4.6"
+const hubVersion = "0.4.8"
 
 func env(key string) string {
 	value := os.Getenv(key)
@@ -26,6 +26,10 @@ func env(key string) string {
 }
 
 func main() {
+	if os.Getenv("BSL_HUB_LOCAL") == "1" {
+		serveLocalHub()
+		return
+	}
 	resource, issuer := env("RESOURCE"), env("ISSUER")
 	base, err := url.Parse(resource)
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.Path == "" {
