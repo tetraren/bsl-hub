@@ -240,17 +240,28 @@ func (a *managedAnalyzer) release(ctx context.Context, k syncKey, state syncStat
 	if err := a.call(ctx, route+"/release", request, &released); err != nil {
 		return err
 	}
-	if err := checkAnalyzerWorkspace(released, cap.Generation); err != nil {
-		return err
+	for poll := 0; ; poll++ {
+		if err := checkAnalyzerWorkspace(released, cap.Generation); err != nil {
+			return err
+		}
+		if released.Phase == "absent" {
+			return nil
+		}
+		if released.Phase != "releasing" || released.Reason == "release_failed" {
+			return errControlRelease
+		}
+		if err := waitLocalPoll(ctx, poll); err != nil {
+			return err
+		}
+		released, err = a.workspace(ctx, route, cap.Generation)
+		if err != nil {
+			return err
+		}
 	}
-	if released.Phase != "absent" {
-		return errControlRelease
-	}
-	return nil
 }
 
 func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState, folder string, delta *indexDelta,
-	before func(analyzerCapabilities, string) error) (analyzerWorkspace, error) {
+	before func(analyzerCapabilities, string) error, onProgress func(string, int, int)) (analyzerWorkspace, error) {
 	route, err := controlWorkspace(k, state)
 	if err != nil {
 		return analyzerWorkspace{}, err
@@ -286,14 +297,23 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 	if err := before(cap, operation); err != nil {
 		return current, err
 	}
+	trustExisting := false
+	expectedSnapshot := ""
+	if delta == nil && state.IndexVersion == version && digestPattern.MatchString(state.IndexSnapshot) &&
+		slices.Contains(cap.IndexModes, "fast-restore") {
+		trustExisting = true
+		expectedSnapshot = state.IndexSnapshot
+	}
 	request := struct {
-		Generation       string      `json:"generation"`
-		OperationID      string      `json:"operationId"`
-		Path             string      `json:"path"`
-		PublishedVersion string      `json:"publishedVersion"`
-		SealedTree       bool        `json:"sealedTree"`
-		Delta            *indexDelta `json:"delta,omitempty"`
-	}{cap.Generation, operation, folder, version, a.exclusiveRoot && state.HubCreated, delta}
+		Generation            string      `json:"generation"`
+		OperationID           string      `json:"operationId"`
+		Path                  string      `json:"path"`
+		PublishedVersion      string      `json:"publishedVersion"`
+		SealedTree            bool        `json:"sealedTree"`
+		Delta                 *indexDelta `json:"delta,omitempty"`
+		TrustExistingSnapshot bool        `json:"trustExistingSnapshot,omitempty"`
+		ExpectedSnapshot      string      `json:"expectedSnapshot,omitempty"`
+	}{cap.Generation, operation, folder, version, a.exclusiveRoot && state.HubCreated, delta, trustExisting, expectedSnapshot}
 	if !resume {
 		sendErr := a.call(ctx, route+"/prepare", request, &current)
 		if sendErr != nil {
@@ -303,7 +323,7 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 			}
 		}
 	}
-	for {
+	for poll := 0; ; poll++ {
 		if err := checkAnalyzerWorkspace(current, cap.Generation); err != nil {
 			return current, err
 		}
@@ -312,12 +332,11 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 		}
 		switch current.Phase {
 		case "building":
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return current, ctx.Err()
-			case <-timer.C:
+			if onProgress != nil && current.Stage != "" {
+				onProgress(current.Stage, current.StageCurrent, current.StageTotal)
+			}
+			if err := waitLocalPoll(ctx, poll); err != nil {
+				return current, err
 			}
 			current, err = a.workspace(ctx, route, cap.Generation)
 			if err != nil {

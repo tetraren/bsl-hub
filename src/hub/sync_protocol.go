@@ -67,10 +67,18 @@ type syncStatus struct {
 	LastPlanID               string         `json:"lastPlanId,omitempty"`
 	SyncState                string         `json:"syncState"`
 	IndexState               string         `json:"indexState"`
-	IndexedRevision          int64          `json:"indexedRevision"`
-	IndexedAt                *time.Time     `json:"indexedAt,omitempty"`
-	AnalyzerMemoryLimitBytes int64          `json:"analyzerMemoryLimitBytes,omitempty"`
-	AnalyzerWaitReason       string         `json:"analyzerWaitReason,omitempty"`
+	IndexedRevision          int64      `json:"indexedRevision"`
+	IndexedAt                *time.Time `json:"indexedAt,omitempty"`
+	IndexingStartedAt        *time.Time `json:"indexingStartedAt,omitempty"`
+	LastBuildKind            string     `json:"lastBuildKind,omitempty"`
+	LastBuildDurationMs      int64      `json:"lastBuildDurationMs,omitempty"`
+	Documents                int        `json:"documents,omitempty"`
+	DocumentsRead            int        `json:"documentsRead,omitempty"`
+	ProgressStage            string     `json:"progressStage,omitempty"`
+	ProgressCurrent          int        `json:"progressCurrent,omitempty"`
+	ProgressTotal            int        `json:"progressTotal,omitempty"`
+	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
+	AnalyzerWaitReason       string     `json:"analyzerWaitReason,omitempty"`
 }
 
 type syncState struct {
@@ -99,6 +107,9 @@ type syncState struct {
 	Pending                  []string   `json:"pendingPublications,omitempty"`
 	IndexedRevision          int64      `json:"indexedRevision,omitempty"`
 	IndexedAt                *time.Time `json:"indexedAt,omitempty"`
+	LastBuildDurationMs      int64      `json:"lastBuildDurationMs,omitempty"`
+	Documents                int        `json:"documents,omitempty"`
+	DocumentsRead            int        `json:"documentsRead,omitempty"`
 	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
 }
 

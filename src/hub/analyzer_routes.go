@@ -150,7 +150,7 @@ func registerAnalyzerRoutes(ctx context.Context, mux *http.ServeMux, base *url.U
 						http.Error(w, "invalid MCP request", http.StatusBadRequest)
 						return
 					}
-					unlock, ok := syncAPI.managedRead(w, envelope, &scope)
+					unlock, ok := syncAPI.managedRead(r.Context(), w, envelope, &scope)
 					if !ok {
 						return
 					}

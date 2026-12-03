@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type mcpEnvelope struct {
@@ -89,7 +90,7 @@ func (a *managedAnalyzer) proxy(target *url.URL) *httputil.ReverseProxy {
 	return proxy
 }
 
-func (a *syncAPI) managedRead(w http.ResponseWriter, mcp mcpEnvelope, scope *managedMCPScope) (func(), bool) {
+func (a *syncAPI) managedRead(ctx context.Context, w http.ResponseWriter, mcp mcpEnvelope, scope *managedMCPScope) (func(), bool) {
 	if mcp.Method != "tools/call" {
 		return func() {}, true
 	}
@@ -153,8 +154,23 @@ func (a *syncAPI) managedRead(w http.ResponseWriter, mcp mcpEnvelope, scope *man
 		return nil, false
 	}
 	if err != nil || !a.store.workspaces.hasProject(k.owner, k.project) || a.index.status(k, state).IndexState != "ready" {
-		if err == nil && state.Evicted == state.Revision && state.Revision > 0 {
-			a.index.requestEvicted(k)
+		if err == nil && state.Evicted == state.Revision && state.Revision > 0 &&
+			len(state.Pending) == 0 && !state.Applying && !state.Deleting {
+			unlock()
+			if a.index.wakeEvicted(ctx, k, 15*time.Second) {
+				if reUnlock := a.store.tryReadView(k); reUnlock != nil {
+					reState, reErr := a.store.load(k)
+					if reErr == nil && a.store.workspaces.hasProject(k.owner, k.project) &&
+						a.index.status(k, reState).IndexState == "ready" {
+						scope.project = k.project
+						a.index.touch(k)
+						return reUnlock, true
+					}
+					reUnlock()
+				}
+			}
+			http.Error(w, "project index is unavailable", http.StatusServiceUnavailable)
+			return nil, false
 		}
 		unlock()
 		http.Error(w, "project index is unavailable", http.StatusServiceUnavailable)

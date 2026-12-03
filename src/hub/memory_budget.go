@@ -39,7 +39,7 @@ func configuredMemoryGate() (*memoryGate, error) {
 		}
 		ceiling = parsed
 	}
-	return &memoryGate{file: file, ceiling: ceiling, idle: time.Minute}, nil
+	return &memoryGate{file: file, ceiling: ceiling, idle: 5 * time.Second}, nil
 }
 
 func (g *memoryGate) read() (memorySample, error) {
@@ -171,30 +171,98 @@ func (i *syncIndexer) requestEvicted(k syncKey) {
 	i.signal(k)
 }
 
-// Do not wait on another repository's readers or evict across users. The
-// current job already pins its own tree. Recheck last access after locking.
-func (i *syncIndexer) evictIdle(ctx context.Context, target syncKey) {
+// wakeEvicted requests reload of an evicted workspace and waits up to timeout
+// for fast hot-restore to finish so MCP callers succeed transparently.
+func (i *syncIndexer) wakeEvicted(ctx context.Context, k syncKey, timeout time.Duration) bool {
+	waiter := make(chan struct{})
+	i.mu.Lock()
+	if i.waiters == nil {
+		i.waiters = make(map[syncKey][]chan struct{})
+	}
+	i.demand[k] = true
+	i.waiters[k] = append(i.waiters[k], waiter)
+	i.mu.Unlock()
+	i.signal(k)
+
+	defer func() {
+		i.mu.Lock()
+		list := i.waiters[k]
+		for idx, ch := range list {
+			if ch == waiter {
+				list = append(list[:idx], list[idx+1:]...)
+				if len(list) == 0 {
+					delete(i.waiters, k)
+				} else {
+					i.waiters[k] = list
+				}
+				break
+			}
+		}
+		i.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-waiter:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (i *syncIndexer) hasAnyResident() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return len(i.resident) > 0
+}
+
+func (i *syncIndexer) hasOtherResident(target syncKey) bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for k := range i.resident {
+		if k != target {
+			return true
+		}
+	}
+	return false
+}
+
+// Do not wait on another repository's readers. Prefer evicting the target
+// owner's LRU idle workspace first, falling back to other owners' idle
+// workspaces when the shared JVM still lacks headroom.
+func (i *syncIndexer) evictIdle(ctx context.Context, target syncKey) bool {
 	type candidate struct {
 		key  syncKey
 		last time.Time
 	}
-	var candidates []candidate
+	var sameOwner, otherOwner []candidate
 	cutoff := time.Now().Add(-i.budget.idle)
 	i.mu.RLock()
 	for k, last := range i.resident {
-		if k.owner == target.owner && !last.After(cutoff) {
-			candidates = append(candidates, candidate{k, last})
+		if k == target || last.After(cutoff) {
+			continue
+		}
+		if k.owner == target.owner {
+			sameOwner = append(sameOwner, candidate{k, last})
+		} else {
+			otherOwner = append(otherOwner, candidate{k, last})
 		}
 	}
 	i.mu.RUnlock()
-	sort.Slice(candidates, func(a, b int) bool { return candidates[a].last.Before(candidates[b].last) })
+	sort.Slice(sameOwner, func(a, b int) bool { return sameOwner[a].last.Before(sameOwner[b].last) })
+	sort.Slice(otherOwner, func(a, b int) bool { return otherOwner[a].last.Before(otherOwner[b].last) })
+	candidates := append(sameOwner, otherOwner...)
 	for _, item := range candidates {
 		if i.tryEvict(ctx, target, item.key, cutoff) {
-			i.nextEviction = time.Now().Add(5 * time.Second)
+			i.nextEviction = time.Now().Add(time.Second)
 			i.signal(item.key)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (i *syncIndexer) tryEvict(ctx context.Context, target, k syncKey, cutoff time.Time) bool {
@@ -215,7 +283,7 @@ func (i *syncIndexer) tryEvict(ctx context.Context, target, k syncKey, cutoff ti
 	if err != nil || state.Deleting || state.Applying {
 		return false
 	}
-	release, cancel := context.WithTimeout(ctx, 4*time.Second)
+	release, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	if err := i.analyzer.releaseWorkspace(release, k, state, filepath.Join(i.store.workspaces.path, k.dir()), false); err != nil {
 		return false
@@ -247,9 +315,16 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 	var sample memorySample
 	var stop func() indexCost
 	revision := state.publishedRevision()
+	var delta *indexDelta
+	if i.analyzer != nil && i.analyzer.managed != nil && i.store != nil {
+		delta = i.store.indexDelta(k, state)
+	}
 	mode := "full"
-	if state.IndexVersion == state.versionAt(k, revision) && state.IndexSnapshot != "" {
+	switch {
+	case state.IndexVersion == state.versionAt(k, revision) && state.IndexSnapshot != "":
 		mode = "restore"
+	case delta != nil:
+		mode = "delta"
 	}
 	if i.budget != nil {
 		var err error
@@ -271,7 +346,16 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 				return errIndexInterrupted
 			}
 			if state.Attempt == nil || state.Attempt.OperationID != operation || operation == "" {
-				if reason := i.budget.decisionFor(fresh, state.ModeCosts[mode]); reason != "" {
+				reason := i.budget.decisionFor(fresh, state.ModeCosts[mode])
+				// Proactively evict idle workspaces before a first cold build when heap is already occupied.
+				if reason == "" && mode == "full" && state.ModeCosts[mode].Heap == 0 && i.hasOtherResident(k) && fresh.Used > fresh.HeapMax/3 {
+					reason = "waiting_memory"
+				}
+				// Never deadlock on a stale high-watermark cost when zero workspaces are loaded and heap is idle.
+				if reason == "waiting_memory" && i.budget.decision(fresh) == "" && !i.hasAnyResident() && fresh.Used <= fresh.HeapMax/3 {
+					reason = ""
+				}
+				if reason != "" {
 					return admissionWait(reason)
 				}
 			}
@@ -305,7 +389,10 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 	folder := filepath.Join(i.store.workspaces.path, k.dir())
 	var err error
 	if i.analyzer.managed != nil {
-		receipt.workspace, err = i.analyzer.managed.build(ctx, k, state, folder, i.store.indexDelta(k, state), before)
+		onProgress := func(stage string, current, total int) {
+			i.setStageProgress(k, revision, stage, current, total)
+		}
+		receipt.workspace, err = i.analyzer.managed.build(ctx, k, state, folder, delta, before, onProgress)
 	} else {
 		// Avoid taking down a resident workspace just to discover there is
 		// insufficient memory for a new registration.

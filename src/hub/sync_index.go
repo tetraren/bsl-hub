@@ -12,11 +12,15 @@ import (
 )
 
 type indexProgress struct {
-	revision int64
-	state    string
-	failures int
-	retryAt  time.Time
-	reason   string
+	revision     int64
+	state        string
+	failures     int
+	retryAt      time.Time
+	reason       string
+	startedAt    time.Time
+	stage        string
+	stageCurrent int
+	stageTotal   int
 }
 
 type indexFailure struct {
@@ -72,13 +76,15 @@ type syncIndexer struct {
 	scanRequested bool
 	queued        map[syncKey]bool
 	builds        []syncKey
+	waiters       map[syncKey][]chan struct{}
 }
 
 func newSyncIndexer(store *syncStore, analyzer *analyzer, jobs *runningJobs) *syncIndexer {
 	return &syncIndexer{store: store, analyzer: analyzer, jobs: jobs, resident: make(map[syncKey]time.Time), demand: make(map[syncKey]bool),
 		wakeup: make(chan struct{}, 1), buildWakeup: make(chan struct{}, 1),
 		progress: make(map[syncKey]indexProgress), building: make(map[syncKey]bool),
-		scheduled: make(map[syncKey]scheduledProject), queued: make(map[syncKey]bool)}
+		scheduled: make(map[syncKey]scheduledProject), queued: make(map[syncKey]bool),
+		waiters: make(map[syncKey][]chan struct{})}
 }
 
 func (i *syncIndexer) setActive(active map[string]bool) {
@@ -101,20 +107,24 @@ func (i *syncIndexer) setActive(active map[string]bool) {
 func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 	published := state.publishedRevision()
 	result := syncStatus{
-		IndexFailures:     state.IndexFailures,
-		IndexRetryAt:      state.retryDue(),
-		Project:           k.project,
-		Owner:             k.owner,
-		Revision:          state.Revision,
-		Version:           state.version(k),
-		PublishedRevision: published,
-		PublishedVersion:  state.versionAt(k, published),
-		PublicationState:  "ready",
-		LastPlanID:        state.LastPlanID,
-		SyncState:         "ready",
-		IndexState:        "pending",
-		IndexedRevision:   state.IndexedRevision,
-		IndexedAt:         state.IndexedAt,
+		IndexFailures:       state.IndexFailures,
+		IndexRetryAt:        state.retryDue(),
+		Project:             k.project,
+		Owner:               k.owner,
+		Revision:            state.Revision,
+		Version:             state.version(k),
+		PublishedRevision:   published,
+		PublishedVersion:    state.versionAt(k, published),
+		PublicationState:    "ready",
+		LastPlanID:          state.LastPlanID,
+		SyncState:           "ready",
+		IndexState:          "pending",
+		IndexedRevision:     state.IndexedRevision,
+		IndexedAt:           state.IndexedAt,
+		LastBuildKind:       state.IndexMode,
+		LastBuildDurationMs: state.LastBuildDurationMs,
+		Documents:           state.Documents,
+		DocumentsRead:       state.DocumentsRead,
 	}
 	switch {
 	case state.Deleting:
@@ -148,6 +158,13 @@ func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 			case "indexing":
 				result.IndexState, result.Indexing = "pending", true
 				result.IndexRetryAt = time.Time{}
+				if !progress.startedAt.IsZero() {
+					started := progress.startedAt
+					result.IndexingStartedAt = &started
+				}
+				result.ProgressStage = progress.stage
+				result.ProgressCurrent = progress.stageCurrent
+				result.ProgressTotal = progress.stageTotal
 			case "waiting_workspace", "publication_error":
 				result.AnalyzerWaitReason = progress.reason
 				if len(state.Pending) > 0 {
@@ -200,6 +217,16 @@ func (i *syncIndexer) updateProgress(k syncKey, rev int64, state, reason string,
 			progress = indexProgress{revision: rev}
 		}
 		progress.state, progress.reason, progress.retryAt = state, reason, time.Time{}
+		if state == "indexing" {
+			if progress.startedAt.IsZero() {
+				progress.startedAt = time.Now().UTC()
+			}
+			if progress.stage == "" {
+				progress.stage = "prepare"
+			}
+		} else {
+			progress.startedAt, progress.stage, progress.stageCurrent, progress.stageTotal = time.Time{}, "", 0, 0
+		}
 		if state == "waiting_workspace" || state == "publication_error" {
 			progress.failures++
 			if delay == 0 {
@@ -211,9 +238,40 @@ func (i *syncIndexer) updateProgress(k syncKey, rev int64, state, reason string,
 			progress.failures = 0
 		}
 		i.progress[k] = progress
+		if state == "ready" || state == "error" || state == "insufficient_memory" {
+			i.notifyWaitersLocked(k)
+		}
 	}
 	i.mu.Unlock()
 	i.deferProject(k, retry)
+}
+
+func (i *syncIndexer) setStageProgress(k syncKey, rev int64, stage string, current, total int) {
+	if stage == "" {
+		return
+	}
+	i.mu.Lock()
+	if i.active[k.owner] {
+		progress := i.progress[k]
+		if progress.revision == rev && progress.state == "indexing" {
+			progress.stage = stage
+			progress.stageCurrent = current
+			progress.stageTotal = total
+			i.progress[k] = progress
+		}
+	}
+	i.mu.Unlock()
+}
+
+func (i *syncIndexer) notifyWaitersLocked(k syncKey) {
+	list := i.waiters[k]
+	if len(list) == 0 {
+		return
+	}
+	delete(i.waiters, k)
+	for _, ch := range list {
+		close(ch)
+	}
 }
 
 // An observation can only confirm a receipt for the tree that was actually
@@ -382,12 +440,19 @@ func (i *syncIndexer) sameMetricGeneration(state syncState) bool {
 
 func (i *syncIndexer) setReady(k syncKey, rev int64) {
 	i.setProgress(k, rev, "ready")
+	var idle time.Duration
+	if i.budget != nil {
+		idle = i.budget.idle
+	}
 	i.mu.Lock()
 	if i.active[k.owner] {
 		if _, seen := i.resident[k]; !seen {
-			i.resident[k] = time.Now().UTC()
+			// A freshly indexed repository with no MCP reads yet can yield immediately
+			// if another repository needs memory; actual MCP reads refresh via touch().
+			i.resident[k] = time.Now().UTC().Add(-idle)
 		}
 		delete(i.demand, k)
+		i.notifyWaitersLocked(k)
 	}
 	i.mu.Unlock()
 }
@@ -457,6 +522,9 @@ func (i *syncIndexer) buildProject(ctx context.Context, k syncKey) {
 	current.IndexSnapshot = receipt.workspace.Snapshot
 	current.IndexVersion = state.versionAt(k, revision)
 	current.IndexMode = receipt.workspace.Mode
+	current.Documents = receipt.workspace.Documents
+	current.DocumentsRead = receipt.workspace.DocumentsRead
+	current.LastBuildDurationMs = max(int64(0), time.Since(started).Milliseconds())
 	if receipt.cost.PeakCgroup > 0 {
 		current.Measured = receipt.cost
 		if current.ModeCosts == nil {
@@ -491,11 +559,14 @@ func (i *syncIndexer) buildProject(ctx context.Context, k syncKey) {
 func (i *syncIndexer) indexFailed(job context.Context, k syncKey, state syncState, err error) {
 	var wait admissionWait
 	if errors.As(err, &wait) {
+		evicted := false
 		if wait == "waiting_memory" && !time.Now().Before(i.nextEviction) {
-			i.evictIdle(job, k)
+			evicted = i.evictIdle(job, k)
 		}
 		delay := 2 * time.Second
-		if wait == "waiting_workspace" {
+		if evicted {
+			delay = 750 * time.Millisecond
+		} else if wait == "waiting_workspace" {
 			delay = removalRetry
 		}
 		i.updateProgress(k, state.Revision, string(wait), string(wait), delay)
