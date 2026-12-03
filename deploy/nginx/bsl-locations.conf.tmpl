@@ -1,7 +1,9 @@
+# Template: copy to bsl-locations.conf and replace <remote BSL server> with your public hostname.
+# Public MCP endpoint: https://<remote BSL server>/bsl/mcp
 location ~ ^/bsl/(mcp|list_bsl_servers|profiles/[a-z0-9][a-z0-9_-]*/mcp)$ {
     client_max_body_size 1m;
     proxy_http_version 1.1;
-    proxy_set_header Host myvpn.mytunnel.org;
+    proxy_set_header Host <remote BSL server>;
     proxy_set_header Connection "";
     proxy_buffering off;
     proxy_read_timeout 16m;

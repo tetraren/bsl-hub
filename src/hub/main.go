@@ -37,10 +37,6 @@ func main() {
 	}
 	stop, done := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer done()
-	if upstream := os.Getenv("MCP_UPSTREAM"); upstream != "" {
-		serveProxy(stop, base, issuer, upstream)
-		return
-	}
 	rootPath := env("WORKSPACE_ROOT")
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {

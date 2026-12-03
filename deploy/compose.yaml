@@ -1,0 +1,128 @@
+name: bsl-sync
+
+x-defaults:
+  restart: unless-stopped
+  security_opt: &security_opt
+    - no-new-privileges:true
+  cap_drop: &cap_drop
+    - ALL
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: 5m
+      max-file: '2'
+
+services:
+  bsl:
+    restart: unless-stopped
+    security_opt: *security_opt
+    cap_drop: *cap_drop
+    logging: *logging
+    image: eclipse-temurin@sha256:ce2ef9d2d67a68de5e196d4de9d743327c44a10b57fe02ec39f572c652cacfd3
+    user: "65532:65532"
+    read_only: true
+    mem_limit: ${BSL_MEM_LIMIT:-3758096384}
+    memswap_limit: ${BSL_MEM_LIMIT:-3758096384}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+      - /run/bsl-sqlite-jni:rw,exec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
+    environment:
+      LANG: C.UTF-8
+      JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=${BSL_CPU_COUNT:-2} -Duser.home=/tmp -javaagent:/opt/bsl-budget.jar=/run/bsl-budget/sample.json
+      _JAVA_OPTIONS: -Xms128m -Xmx${BSL_JAVA_HEAP:-2400m} -XX:+UseG1GC -XX:+StartAttachListener
+    volumes:
+      - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/bsl-budget.jar:/opt/bsl-budget.jar:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/metrics:/run/bsl-budget:rw
+      - type: bind
+        source: ${BSL_LS_JAR:?set path to bsllsmod JAR in deploy/.env}
+        target: /opt/bsllsmod.jar
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BSL_CACHE_DIR:?set path to persistent SQLite cache dir in deploy/.env}
+        target: /hub-cache
+        read_only: false
+        bind:
+          create_host_path: false
+      - &control_token
+        type: bind
+        source: ${BSL_CONTROL_TOKEN:?set path to control token file in deploy/.env}
+        target: /run/bsl-hub-control-token
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint:
+      - java
+      - -XX:+UseCompactObjectHeaders
+      - --enable-native-access=ALL-UNNAMED
+      - -Dorg.sqlite.tmpdir=/run/bsl-sqlite-jni
+      - -jar
+      - /opt/bsllsmod.jar
+    command:
+      - mcp
+      - --protocol
+      - streamable
+      - --hub-managed
+      - --hub-workspace-root=/workspaces
+      - --hub-cache-root=/hub-cache
+      - --hub-control-token-file=/run/bsl-hub-control-token
+      - --server.port=8080
+    networks:
+      - analysis
+
+  hub:
+    restart: unless-stopped
+    security_opt: *security_opt
+    cap_drop: *cap_drop
+    logging: *logging
+    image: ${BSL_HUB_IMAGE:-bsl-sync-hub:0.4.9}
+    user: "65532:65532"
+    read_only: true
+    mem_limit: 96m
+    depends_on:
+      - bsl
+    environment:
+      RESOURCE: ${RESOURCE:-${BSL_ORIGIN:?set BSL_ORIGIN (https://<remote BSL server>) in deploy/.env}/bsl/mcp}
+      ISSUER: ${ISSUER:-${BSL_ORIGIN}/bsl/auth/orgs/bsl}
+      JWKS: http://casdoor:8000/.well-known/jwks
+      USERINFO: http://casdoor:8000/api/userinfo
+      BSL_ENDPOINT: http://bsl:8080/mcp
+      CASDOOR_DIRECTORY_API: http://casdoor:8000/api
+      WORKSPACE_ROOT: /workspaces
+      SYNC_CLIENT_ID: ${BSL_SYNC_CLIENT_ID:?set BSL_SYNC_CLIENT_ID in deploy/.env}
+      SYNC_RESOURCE: ${SYNC_RESOURCE:-${BSL_ORIGIN}/sync}
+      SYNC_STATE_ROOT: /sync-state
+      BSL_MEMORY_SAMPLE: /run/bsl-budget/sample.json
+      BSL_ENDPOINT_OWNER: ${BSL_ENDPOINT_OWNER:-}
+      BSL_ALTERNATIVES: '[]'
+      BSL_HUB_CONTROL_URL: http://bsl:8080/_hub/v1
+      BSL_HUB_CONTROL_TOKEN_FILE: /run/bsl-hub-control-token
+      BSL_HUB_EXCLUSIVE_SYNC_ROOT: '1'
+    volumes:
+      - ${BSL_DIRECTORY_JSON:-./private/directory.json}:/run/bsl-directory.json:ro
+      - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces
+      - type: bind
+        source: ${BSL_SYNC_STATE_DIR:-/opt/bsl/hub/data/sync}
+        target: /sync-state
+        bind:
+          create_host_path: false
+      - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/metrics:/run/bsl-budget:ro
+      - *control_token
+    ports:
+      - 127.0.0.1:${BSL_HUB_PORT:-18550}:8080
+    networks:
+      - analysis
+      - auth
+
+networks:
+  analysis:
+    internal: true
+  auth:
+    name: casdoor-auth
+    external: true

@@ -1,7 +1,15 @@
-# Локальные настройки и данные служб
+# Локальные настройки, секреты и данные служб
+AGENTS.md
 .env
 .env.*
+!*.tmpl
 !.env.example
+deploy/.env
+deploy/*.local.*
+deploy/private/
+deploy/directory.json
+deploy/nginx/*.conf
+!deploy/**/*.tmpl
 compose.override.yaml
 compose.override.yml
 .bsl-prototype

@@ -56,7 +56,7 @@ func TestNativeCatalogueChange(t *testing.T) {
 }
 
 func TestPinnedReadDuringIndexing(t *testing.T) {
-	k := syncKey{"fffa1230-7d90-4bf7-8185-c5636f1ea122", "demo"}
+	k := syncKey{"11111111-1111-4111-8111-111111111111", "demo"}
 	store := openTestStore(t, t.TempDir(), t.TempDir())
 	if _, _, err := store.create(k); err != nil {
 		t.Fatal(err)
@@ -137,9 +137,9 @@ func TestPinnedReadDuringIndexing(t *testing.T) {
 }
 
 func TestProfileIsolationAndProxyTransport(t *testing.T) {
-	const owner = "fffa1230-7d90-4bf7-8185-c5636f1ea122"
+	const owner = "11111111-1111-4111-8111-111111111111"
 	base, _ := url.Parse("https://example.org/bsl/mcp")
-	profiles, err := analyzerProfiles("http://java/mcp", owner, `[{"id":"rust","owner":"fffa1230-7d90-4bf7-8185-c5636f1ea122","endpoint":"http://rust/mcp"}]`)
+	profiles, err := analyzerProfiles("http://java/mcp", owner, `[{"id":"rust","owner":"11111111-1111-4111-8111-111111111111","endpoint":"http://rust/mcp"}]`)
 	if err != nil || profileURL(base, profiles[1]).Path != "/bsl/profiles/rust/mcp" {
 		t.Fatal(profiles, err)
 	}

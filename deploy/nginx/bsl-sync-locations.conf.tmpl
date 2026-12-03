@@ -1,3 +1,5 @@
+# Template: copy to bsl-sync-locations.conf and replace <remote BSL server> with your public hostname.
+# Public Sync endpoint: https://<remote BSL server>/sync
 location = /sync {
     limit_except GET { deny all; }
     limit_req zone=bsl_sync burst=12 nodelay;
@@ -12,7 +14,7 @@ location ^~ /sync/v1/ {
     client_max_body_size 85m;
     client_body_timeout 35s;
     proxy_http_version 1.1;
-    proxy_set_header Host myvpn.mytunnel.org;
+    proxy_set_header Host <remote BSL server>;
     proxy_set_header Connection "";
     proxy_request_buffering off;
     proxy_read_timeout 50s;
