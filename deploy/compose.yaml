@@ -18,7 +18,7 @@ services:
     security_opt: *security_opt
     cap_drop: *cap_drop
     logging: *logging
-    image: ${BSL_JAVA_IMAGE:-bsl-semeru-jlink:25.0.5.0}
+    image: ${BSL_JAVA_IMAGE:-ghcr.io/tetraren/bslls-sqlite:0.2.30}
     user: "65532:65532"
     read_only: true
     mem_limit: ${BSL_MEM_LIMIT:-3758096384}
@@ -38,12 +38,8 @@ services:
       - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces:ro
       - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/bsl-budget.jar:/opt/bsl-budget.jar:ro
       - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/metrics:/run/bsl-budget:rw
-      - type: bind
-        source: ${BSL_LS_DIR:?set path to extracted bslls-sqlite dir in deploy/.env}
-        target: /opt/bslls-sqlite
-        read_only: true
-        bind:
-          create_host_path: false
+      # Optional: override bundled /opt/bslls-sqlite with a local extracted directory
+      # - ${BSL_LS_DIR}:/opt/bslls-sqlite:ro
       - type: bind
         source: ${BSL_SCC_DIR:?set path to persistent OpenJ9 SCC dir in deploy/.env}
         target: /run/bsl-scc
@@ -86,7 +82,7 @@ services:
     security_opt: *security_opt
     cap_drop: *cap_drop
     logging: *logging
-    image: ${BSL_HUB_IMAGE:-bsl-sync-hub:0.4.9}
+    image: ${BSL_HUB_IMAGE:-ghcr.io/tetraren/bsl-sync-hub:0.4.11}
     user: "65532:65532"
     read_only: true
     mem_limit: 96m

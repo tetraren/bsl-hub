@@ -1,0 +1,58 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/hub/go.mod
+      - name: Run tests
+        run: go -C src/hub test ./...
+      - name: Build Linux and Windows binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "-s -w" -o ../../dist/bsl-sync-hub .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "-s -w" -o ../../dist/bsl-sync-hub.exe .
+          (cd dist && sha256sum bsl-sync-hub > bsl-sync-hub.sha256 && sha256sum bsl-sync-hub.exe > bsl-sync-hub.exe.sha256)
+      - name: Build Docker image
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/bsl-sync-hub"
+          TAG="${{ github.ref_name }}"
+          docker build -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
+      - name: Push to GHCR and export docker archive
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/bsl-sync-hub"
+          TAG="${{ github.ref_name }}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
+          ARCHIVE="dist/bsl-sync-hub-${TAG}-linux-amd64.docker.tar.gz"
+          docker save "${IMAGE}:${TAG}" | gzip -9 > "${ARCHIVE}"
+          (cd dist && sha256sum "bsl-sync-hub-${TAG}-linux-amd64.docker.tar.gz" > "bsl-sync-hub-${TAG}-linux-amd64.docker.tar.gz.sha256")
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/bsl-sync-hub
+            dist/bsl-sync-hub.sha256
+            dist/bsl-sync-hub.exe
+            dist/bsl-sync-hub.exe.sha256
+            dist/bsl-sync-hub-*-linux-amd64.docker.tar.gz
+            dist/bsl-sync-hub-*-linux-amd64.docker.tar.gz.sha256
+          generate_release_notes: true
