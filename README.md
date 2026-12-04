@@ -19,7 +19,40 @@
 
 ---
 
-## Быстрый старт и конфигурация
+## Быстрый старт (попробовать локально без OAuth и Casdoor)
+
+Чтобы запустить `bsl-sync-hub` самостоятельно на локальной машине без Casdoor, OAuth и HTTPS, используется локальный режим `BSL_HUB_LOCAL=1` (слушает только `127.0.0.1`):
+
+```bash
+# 1. Создайте общий файл токена и пустую служебную папку managed
+mkdir -p ./managed ./cache ./hub-data
+echo "dev-token-1234567890" > ./control.token
+
+# 2. В первом терминале запустите анализатор bslls-sqlite на 127.0.0.1:8080
+java --enable-native-access=ALL-UNNAMED -Xmx2400m -Dfile.encoding=UTF-8 \
+  -jar bslls-sqlite.jar mcp --protocol streamable --hub-managed --hub-external-roots \
+  --hub-workspace-root=./managed --hub-cache-root=./cache \
+  --hub-control-token-file=./control.token --server.port=8080
+
+# 3. Во втором терминале запустите bsl-sync-hub
+BSL_HUB_LOCAL=1 \
+HUB_ADDR=127.0.0.1:39500 \
+BSL_ENDPOINT=http://127.0.0.1:8080/mcp \
+BSL_HUB_CONTROL_URL=http://127.0.0.1:8080/_hub/v1 \
+BSL_HUB_CONTROL_TOKEN_FILE=./control.token \
+BSL_LOCAL_DATA_DIR=./hub-data \
+./bsl-sync-hub
+```
+
+Что делает этот запуск: поднимает локальный MCP-шлюз на `http://127.0.0.1:39500/mcp` (можно сразу подключить ИИ-агента) и локальный REST API управления проектами `/local/v1/projects/{id}` с авторизацией по заголовку `X-BSL-Hub-Token`. Состояние проектов хранится в `./hub-data`. Проверить готовность можно запросом:
+
+```bash
+curl -H "X-BSL-Hub-Token: dev-token-1234567890" http://127.0.0.1:39500/local/v1/health
+```
+
+---
+
+## Справка по переменным окружения
 
 CLI-флагов нет - настройка выполняется через переменные окружения.
 
