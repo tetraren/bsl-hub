@@ -33,14 +33,14 @@ services:
     environment:
       LANG: C.UTF-8
       JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=${BSL_CPU_COUNT:-2} -Duser.home=/tmp -javaagent:/opt/bsl-budget.jar=/run/bsl-budget/sample.json
-      _JAVA_OPTIONS: -Xms128m -Xmx${BSL_JAVA_HEAP:-2400m} -XX:+IdleTuningGcOnIdle -XX:+IdleTuningCompactOnIdle -XX:IdleTuningMinIdleWaitTime=30 -Xshareclasses:name=bsllsmod,cacheDir=/run/bsl-scc,nonfatal -Xscmx160m -Xscmaxaot48m
+      _JAVA_OPTIONS: -Xms128m -Xmx${BSL_JAVA_HEAP:-2400m} -XX:+IdleTuningGcOnIdle -XX:+IdleTuningCompactOnIdle -XX:IdleTuningMinIdleWaitTime=30 -Xshareclasses:name=bslls-sqlite,cacheDir=/run/bsl-scc,nonfatal -Xscmx160m -Xscmaxaot48m
     volumes:
       - ${BSL_DATA_ROOT:-/opt/bsl}/workspaces:/workspaces:ro
       - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/bsl-budget.jar:/opt/bsl-budget.jar:ro
       - ${BSL_DATA_ROOT:-/opt/bsl}/analyzer-budget/metrics:/run/bsl-budget:rw
       - type: bind
-        source: ${BSL_LS_DIR:?set path to extracted bsllsmod dir in deploy/.env}
-        target: /opt/bsllsmod
+        source: ${BSL_LS_DIR:?set path to extracted bslls-sqlite dir in deploy/.env}
+        target: /opt/bslls-sqlite
         read_only: true
         bind:
           create_host_path: false
@@ -68,7 +68,7 @@ services:
       - --enable-native-access=ALL-UNNAMED
       - -Dorg.sqlite.tmpdir=/run/bsl-sqlite-jni
       - -jar
-      - /opt/bsllsmod/${BSL_LS_JAR_NAME:-bsllsmod-1.1.0-rc.9-try2.29.jar}
+      - /opt/bslls-sqlite/${BSL_LS_JAR_NAME:-bslls-sqlite.jar}
     command:
       - mcp
       - --protocol

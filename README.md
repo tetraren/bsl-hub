@@ -1,49 +1,75 @@
-# BSL Hub
+# BSLHub (`bsl-sync-hub`)
 
-Шлюз синхронизации исходников 1С/BSL и управляемого MCP (Streamable HTTP) поверх `BSLLSmod`. Работает в двух режимах:
+Легкий Go-шлюз для маршрутизации MCP-запросов, OAuth 2.0 авторизации, дельта-синхронизации исходников 1С и управления бюджетом памяти анализатора `bslls-sqlite`.
 
-- **Локальный режим (`BSL_HUB_LOCAL=1`)** — запускается рядом с `BSLSyncClient` на Windows (`127.0.0.1`), индексирует локальные проекты напрямую (`--hub-external-roots`) и отдаёт локальный MCP без OAuth.
-- **Серверный режим (Linux Docker)** — принимает файлы от `BSLSyncClient` через HTTPS Sync API (`https://<remote BSL server>/sync`), управляет публикацией/удалением ревизий, бюджетом памяти JVM (вытеснение неактивных репозиториев и горячий старт) и проксирует OAuth MCP (`https://<remote BSL server>/bsl/mcp` или `https://<remote BSL server>/mcp`) к `BSLLSmod`.
+[![Go](https://img.shields.io/badge/Go-1.25%2B-00add8)](#как-собрать-самому)
+[![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20x64-slate)](#как-собрать-самому)
 
-## Структура проекта
+Часть экосистемы **[1c-bsl-mcp-suite](https://github.com/tetraren/1c-bsl-mcp-suite)** (готовые Windows-архивы и подробная документация по серверному Docker/Kubernetes-развертыванию находятся там).
 
-- [`src/hub/`](src/hub/) — исходный код Go, юнит-тесты и `Dockerfile`.
-- [`src/budget/`](src/budget/) — Java-агент измерения памяти JVM и cgroup (`BudgetAgent.java`, `build.ps1`).
-- [`deploy/`](deploy/) — шаблоны развёртывания (секреты и локальные пути не хранятся в git):
-  - [`deploy/compose.yaml`](deploy/compose.yaml) — Docker Compose для `bsl-sync-hub` + `BSLLSmod --hub-managed`.
-  - [`deploy/.env.tmpl`](deploy/.env.tmpl) — шаблон переменных окружения (скопируйте в `deploy/.env`).
-  - [`deploy/directory.json.tmpl`](deploy/directory.json.tmpl) — шаблон секретов каталога Casdoor (скопируйте в `deploy/private/directory.json`).
-  - [`deploy/nginx/`](deploy/nginx/) — шаблоны конфигов Nginx (`*.conf.tmpl`; скопируйте в `*.conf` и подставьте свой домен вместо `<remote BSL server>`).
-- [`build.ps1`](build.ps1) — сборка статического бинарника `dist/bsl-sync-hub` (Linux) или `dist/bsl-sync-hub.exe` (Windows).
+---
 
-## Сборка и тестирование
+## Ключевые особенности
 
-Требуется Go 1.27 или новее:
+- **Два режима в одном бинарнике** - локальный loopback-режим (`BSL_HUB_LOCAL=1`) для Windows Desktop и многопользовательский серверный режим с OAuth 2.0 (Casdoor или любой внешний OIDC).
+- **Изоляция пользователей** - каждый владелец работает только в своем дереве `/workspaces/<owner-uuid>/<project>` (до 32 проектов), перекрестный доступ отклоняется с `HTTP 403`.
+- **Контроль бюджета памяти и LRU-вытеснение** - читает метрики cgroup/heap от `bsl-budget.jar`, автоматически вытесняет простаивающие проекты при нехватке RAM и прозрачно поднимает их из SQLite-кэша (`wakeEvicted` / `fast-restore` за ~0.5-1 с).
+- **Надежная дельта-синхронизация** - очередь публикаций `/sync/v1`, цепочка SHA-256, защита от гонок и фоновое удаление проектов.
+- **Минимальный footprint** - статический Go-бинарник, работает в контейнере `read_only`, non-root `65532:65532`, лимит памяти 96 MiB.
 
-```sh
-go -C src/hub test -mod=readonly ./...
-```
+---
 
-Сборка бинарников (PowerShell):
+## Быстрый старт и конфигурация
+
+CLI-флагов нет - настройка выполняется через переменные окружения.
+
+### Основные переменные окружения
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `BSL_HUB_LOCAL` | `0` | `1` - локальный режим без OAuth (для `BSLSyncClient`) |
+| `HUB_ADDR` | `:8080` | Адрес прослушивания HTTP |
+| `BSL_ENDPOINT` | - | URL MCP-анализатора (например `http://bsl:8080/mcp`) |
+| `BSL_HUB_CONTROL_URL` | - | URL управляющего API анализатора (`http://bsl:8080/_hub/v1`) |
+| `BSL_HUB_CONTROL_TOKEN_FILE` | - | Файл общего токена для `/_hub/v1` |
+| `WORKSPACE_ROOT` | - | Корень рабочих деревьев (в серверном режиме) |
+| `SYNC_STATE_ROOT` | - | Каталог состояния Sync и журнала ревизий |
+| `BSL_LOCAL_DATA_DIR` | - | Каталог данных в локальном режиме |
+| `BSL_MEMORY_SAMPLE` | - | Путь к `sample.json` от `bsl-budget.jar` |
+| `BSL_HUB_EXCLUSIVE_SYNC_ROOT` | `0` | `1` - эксклюзивная запись Hub в `/workspaces` (включает `fast-restore`) |
+| `RESOURCE` / `SYNC_RESOURCE` | - | Внешние HTTPS URL для MCP и Sync (серверный режим) |
+| `ISSUER` / `JWKS` / `USERINFO` | - | Конечные точки OAuth 2.0 / OIDC (Casdoor или внешний IdP) |
+| `DIRECTORY_CREDENTIALS` | `/run/bsl-directory.json` | JSON с учетными данными Casdoor Directory API |
+| `BSL_ENDPOINT_OWNER` | - | UUID владельца профиля по умолчанию |
+| `BSL_ALTERNATIVES` | `[]` | JSON-список дополнительных профилей анализаторов |
+
+Шаблоны развертывания лежат в [deploy/](deploy/).
+
+---
+
+## Как собрать самому
+
+Требования: Go 1.25+.
 
 ```powershell
-# Linux amd64 (для Docker-контейнера)
+# Сборка для Linux amd64 (по умолчанию)
 .\build.ps1 -TargetOS linux
 
-# Windows amd64 (для локального MCP в BSLSuite All-in-One)
+# Сборка для Windows amd64
 .\build.ps1 -TargetOS windows
+
+# Запуск юнит-тестов
+go -C .\src\hub test ./...
 ```
 
-Сборка Java-агента бюджета памяти (`src/budget/build.ps1`, JDK 17+):
+Готовый бинарник помещается в `dist/bsl-sync-hub` (или `dist/bsl-sync-hub.exe`).
 
-```powershell
-.\src\budget\build.ps1
-```
+---
 
-## Развёртывание на сервере
+## Благодарности и лицензия
 
-1. Скопируйте шаблоны и заполните реальные значения (локальные файлы исключены через `.gitignore`):
-   - `deploy/.env.tmpl` → `deploy/.env` (укажите `BSL_ORIGIN=https://<remote BSL server>`, OAuth-параметры и пути к JAR/кэшу)
-   - `deploy/directory.json.tmpl` → `deploy/private/directory.json`
-   - `deploy/nginx/*.conf.tmpl` → `*.conf` на прокси-сервере Nginx
-2. Соберите образ из `src/hub/Dockerfile` и запустите `docker compose -f deploy/compose.yaml --env-file deploy/.env up -d`.
+- **[modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk)** - официальный Go SDK для MCP.
+- **[1c-syntax/bsl-language-server](https://github.com/1c-syntax/bsl-language-server)** - основа анализатора BSL.
+- **Casdoor** - OAuth 2.0 / OIDC провайдер и Directory API.
+
+См. файл `LICENSE` в корне репозитория и общие уведомления в [1c-bsl-mcp-suite](https://github.com/tetraren/1c-bsl-mcp-suite).
