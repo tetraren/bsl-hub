@@ -97,7 +97,7 @@ services:
       CASDOOR_DIRECTORY_API: http://casdoor:8000/api
       WORKSPACE_ROOT: /workspaces
       SYNC_CLIENT_ID: ${BSL_SYNC_CLIENT_ID:?set BSL_SYNC_CLIENT_ID in deploy/.env}
-      SYNC_RESOURCE: ${SYNC_RESOURCE:-${BSL_ORIGIN}/sync}
+      SYNC_RESOURCE: ${SYNC_RESOURCE:-${BSL_ORIGIN}/bsl/sync}
       SYNC_STATE_ROOT: /sync-state
       BSL_MEMORY_SAMPLE: /run/bsl-budget/sample.json
       BSL_ENDPOINT_OWNER: ${BSL_ENDPOINT_OWNER:-}

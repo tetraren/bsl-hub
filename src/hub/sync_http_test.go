@@ -16,7 +16,7 @@ import (
 )
 
 func TestSyncOAuthDiscoveryAtResourceURL(t *testing.T) {
-	const resource = "https://hub.example.test/sync"
+	const resource = "https://hub.example.test/bsl/sync"
 	const issuer = "https://hub.example.test/bsl/auth/orgs/bsl"
 	const clientID = "public-native-client"
 	t.Setenv("SYNC_CLIENT_ID", clientID)
@@ -34,7 +34,7 @@ func TestSyncOAuthDiscoveryAtResourceURL(t *testing.T) {
 		"resource": resource, "authorization_servers": []any{issuer}, "scopes_supported": []any{syncScope},
 		"bearer_methods_supported": []any{"header"}, "client_id": clientID, "hub_version": hubVersion,
 	}
-	for _, urlPath := range []string{"/sync", "/.well-known/oauth-protected-resource/sync"} {
+	for _, urlPath := range []string{"/bsl/sync", "/.well-known/oauth-protected-resource/bsl/sync"} {
 		resp := httptest.NewRecorder()
 		mux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, urlPath, nil))
 		got := map[string]any{}
