@@ -25,8 +25,12 @@ jobs:
       - name: Build Linux and Windows binaries
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "-s -w" -o ../../dist/bsl-sync-hub .
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "-s -w" -o ../../dist/bsl-sync-hub.exe .
+          LDFLAGS="-s -w"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            LDFLAGS="-s -w -X main.hubVersion=${GITHUB_REF_NAME}"
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o ../../dist/bsl-sync-hub .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go -C src/hub build -mod=readonly -trimpath -ldflags "${LDFLAGS}" -o ../../dist/bsl-sync-hub.exe .
           (cd dist && sha256sum bsl-sync-hub > bsl-sync-hub.sha256 && sha256sum bsl-sync-hub.exe > bsl-sync-hub.exe.sha256)
       - name: Build Docker image
         run: |

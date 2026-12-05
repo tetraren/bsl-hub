@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.4.12] - 2026-12-05
+- `hubVersion` вынесен в переменную и подставляется из тега релиза через `-ldflags` в CI, чтобы `/bsl/sync` возвращал актуальную версию сборки.
+
 ## [0.4.11] - 2026-12-04
 - Обновлен шаблон `deploy/compose.yaml` под `bslls-sqlite.jar`, добавлены `LICENSE` (GNU LGPL v3.0), `AUTHORS.md` и обновленный `README.md`.
 
