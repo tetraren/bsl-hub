@@ -144,7 +144,10 @@ func (h *localHub) handler(proxy http.Handler) http.Handler {
 	mux.HandleFunc("PUT "+localRoute, h.guard(h.putProject))
 	mux.HandleFunc("DELETE "+localRoute, h.guard(h.deleteProject))
 	mux.HandleFunc("POST "+localRoute+"/refresh", h.guard(h.refreshProject))
-	mux.HandleFunc(localMCPRoute, h.guard(h.mcp(proxy)))
+	// Local MCP endpoint is consumed directly by local AI harnesses on 127.0.0.1
+	// without the internal control token; Host/Origin loopback checks still apply,
+	// and managedAnalyzer.proxy injects X-BSL-Hub-Token when forwarding to BSLLSmod.
+	mux.HandleFunc(localMCPRoute, h.mcp(proxy))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !loopbackHost(r.Host) {
 			http.Error(w, "loopback only", http.StatusForbidden)

@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.4.13] - 2026-12-06
+- Исправлена ошибка `401 Unauthorized` на локальном MCP-маршруте `http://127.0.0.1:39500/mcp`: снят middleware `guard` (`X-BSL-Hub-Token`) с `/mcp` в локальном режиме (`BSL_HUB_LOCAL=1`), при этом сохранены проверки loopback `Host`/`Origin`, требование `X-BSL-Hub-Token` на управляющих маршрутах (`/healthz`, `/local/v1/projects/*`) и проброс токена в `bslls-sqlite.jar`.
+
 ## [0.4.12] - 2026-12-05
 - `hubVersion` вынесен в переменную и подставляется из тега релиза через `-ldflags` в CI, чтобы `/bsl/sync` возвращал актуальную версию сборки.
 

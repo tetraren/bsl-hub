@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var hubVersion = "0.4.12"
+var hubVersion = "0.4.13"
 
 func env(key string) string {
 	value := os.Getenv(key)
