@@ -110,7 +110,7 @@ func (a *syncAPI) managedRead(ctx context.Context, w http.ResponseWriter, mcp mc
 		for _, name := range names {
 			k := syncKey{scope.owner, name}
 			state, err := a.store.load(k)
-			if err == nil && a.index.status(k, state).IndexState == "ready" {
+			if err == nil && state.IndexMode != platformHelpMode && a.index.status(k, state).IndexState == "ready" {
 				ready = append(ready, name)
 			}
 		}
@@ -153,7 +153,8 @@ func (a *syncAPI) managedRead(ctx context.Context, w http.ResponseWriter, mcp mc
 		http.Error(w, "unknown sync project", http.StatusNotFound)
 		return nil, false
 	}
-	if err != nil || !a.store.workspaces.hasProject(k.owner, k.project) || a.index.status(k, state).IndexState != "ready" {
+	if err != nil || !a.store.workspaces.hasProject(k.owner, k.project) ||
+		state.IndexMode == platformHelpMode || a.index.status(k, state).IndexState != "ready" {
 		if err == nil && state.Evicted == state.Revision && state.Revision > 0 &&
 			len(state.Pending) == 0 && !state.Applying && !state.Deleting {
 			unlock()

@@ -52,6 +52,9 @@ func (h *localHub) scopeTool(w http.ResponseWriter, envelope mcpEnvelope, scope 
 	h.mu.RLock()
 	projects := make([]localReadProject, 0, len(h.projects))
 	for id, project := range h.projects {
+		if project.binding.Kind == platformHelpKind {
+			continue
+		}
 		var ready *localReceipt
 		if project.state == "ready" {
 			ready = project.ready

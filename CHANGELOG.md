@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.4.14] - 2026-12-08
+- Добавлена поддержка репозитория справки платформы 1С (`platform_help` / `platform-help`, файлы `shcntx_ru.hbk` и опциональные `shcntx_root`/`shlang_*`/`shquery_*`) в серверном и локальном режимах: репозиторий справки не занимает память JVM, скрыт из `list_workspace_folders` и автоматически привязывается ко всем BSL-проектам владельца через `platformHelpPath` и `fast-restore`.
+
 ## [0.4.13] - 2026-12-06
 - Исправлена ошибка `401 Unauthorized` на локальном MCP-маршруте `http://127.0.0.1:39500/mcp`: снят middleware `guard` (`X-BSL-Hub-Token`) с `/mcp` в локальном режиме (`BSL_HUB_LOCAL=1`), при этом сохранены проверки loopback `Host`/`Origin`, требование `X-BSL-Hub-Token` на управляющих маршрутах (`/healthz`, `/local/v1/projects/*`) и проброс токена в `bslls-sqlite.jar`.
 

@@ -177,11 +177,16 @@ func (h *localHub) reconcile(ctx context.Context, id string) {
 	route := "/workspaces/" + localOwner + "/" + id + "/" + work.binding.Instance
 	switch {
 	case work.binding.Deleting:
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		cap, err := h.capabilities(ctx)
-		if err == nil {
-			err = h.release(ctx, route, cap.Generation, true)
+		var err error
+		if work.binding.Kind != platformHelpKind {
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			cap, capErr := h.capabilities(ctx)
+			if capErr == nil {
+				err = h.release(ctx, route, cap.Generation, true)
+			} else {
+				err = capErr
+			}
 		}
 		h.finish(id, work.binding, time.Time{}, nil, err)
 	case work.state == "ready":
@@ -242,6 +247,9 @@ func (h *localHub) finish(id string, binding localBinding, started time.Time, re
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			if err = syncDirectory(h.data, "."); err == nil {
 				delete(h.projects, id)
+				if binding.Kind == platformHelpKind {
+					h.refreshNonHelpProjectsLocked()
+				}
 				return
 			}
 		}
@@ -276,10 +284,88 @@ func (h *localHub) finish(id string, binding localBinding, started time.Time, re
 	if receipt != nil {
 		project.lastBuildKind = receipt.index.Mode
 	}
+	if binding.Kind == platformHelpKind {
+		h.refreshNonHelpProjectsLocked()
+	}
+}
+
+func (h *localHub) localPlatformHelp() (string, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var bestPath, bestHash string
+	var bestTime time.Time
+	for _, project := range h.projects {
+		if project.binding.Kind != platformHelpKind || project.binding.Deleting || project.state != "ready" || project.ready == nil {
+			continue
+		}
+		if bestPath == "" || project.indexedAt.After(bestTime) ||
+			(project.indexedAt.Equal(bestTime) && project.binding.Root > bestPath) {
+			bestPath = project.binding.Root
+			bestHash = project.ready.index.Snapshot
+			bestTime = project.indexedAt
+		}
+	}
+	return bestPath, bestHash
+}
+
+func (h *localHub) refreshNonHelpProjectsLocked() {
+	var bestPath, bestHash string
+	var bestTime time.Time
+	for _, project := range h.projects {
+		if project.binding.Kind != platformHelpKind || project.binding.Deleting || project.state != "ready" || project.ready == nil {
+			continue
+		}
+		if bestPath == "" || project.indexedAt.After(bestTime) ||
+			(project.indexedAt.Equal(bestTime) && project.binding.Root > bestPath) {
+			bestPath = project.binding.Root
+			bestHash = project.ready.index.Snapshot
+			bestTime = project.indexedAt
+		}
+	}
+	changed := false
+	for _, project := range h.projects {
+		if project.binding.Kind == platformHelpKind || project.binding.Deleting || project.state != "ready" || project.ready == nil {
+			continue
+		}
+		if project.ready.platformHelpPath != bestPath || project.ready.platformHelpHash != bestHash {
+			project.state = "indexing"
+			project.message = ""
+			project.full = true
+			project.startupFast = true
+			project.next = time.Time{}
+			changed = true
+		}
+	}
+	if changed {
+		h.notify()
+	}
 }
 
 func (h *localHub) probe(ctx context.Context, id, route string, work localProject) {
 	if err := h.checkReadyRoot(id, work.binding.Root, work.ready); err != nil {
+		return
+	}
+	if work.binding.Kind == platformHelpKind {
+		ok, _, fp := inspectPlatformHelpDir(work.binding.Root)
+		if !ok || fp != work.ready.index.Snapshot {
+			h.invalidate(id, work.ready, errors.New("файлы справки 1С изменились или недоступны"))
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if current := h.projects[id]; current != nil && current.state == "ready" && current.ready == work.ready {
+			current.next = time.Now().Add(localRetryInterval)
+		}
+		return
+	}
+	if helpPath, helpHash := h.localPlatformHelp(); helpPath != work.ready.platformHelpPath || helpHash != work.ready.platformHelpHash {
+		h.mu.Lock()
+		if current := h.projects[id]; current != nil && current.state == "ready" && current.ready == work.ready {
+			current.state, current.message, current.full, current.startupFast = "indexing", "", true, true
+			current.next = time.Time{}
+			h.notify()
+		}
+		h.mu.Unlock()
 		return
 	}
 	index, err := h.control.workspace(ctx, route, work.ready.index.Generation)
@@ -334,6 +420,24 @@ func (h *localHub) build(ctx context.Context, id, route string, work localProjec
 		return nil, err
 	}
 	defer root.Close()
+	if work.binding.Kind == platformHelpKind {
+		ok, count, fp := inspectPlatformHelpDir(root.Name())
+		if !ok {
+			return nil, errors.New("в папке не найден файл справки shcntx_ru.hbk")
+		}
+		return &localReceipt{
+			index: analyzerWorkspace{
+				Phase:            "ready",
+				PublishedVersion: work.binding.Version,
+				Snapshot:         fp,
+				Mode:             platformHelpMode,
+				Documents:        count,
+				DocumentsRead:    count,
+			},
+			rootInfo: info,
+		}, nil
+	}
+	helpPath, helpHash := h.localPlatformHelp()
 	cap, err := h.capabilities(ctx)
 	if err != nil {
 		return nil, err
@@ -386,7 +490,7 @@ func (h *localHub) build(ctx context.Context, id, route string, work localProjec
 	if err != nil {
 		return nil, err
 	}
-	index, err := h.startIndex(ctx, id, work.binding, route, root.Name(), work.binding.Version, cap, delta, trustExisting)
+	index, err := h.startIndex(ctx, id, work.binding, route, root.Name(), work.binding.Version, cap, delta, trustExisting, helpPath)
 	if err != nil && delta != nil && !errors.Is(err, errControlBusy) && ctx.Err() == nil {
 		// In case a file changed while the delta was being read, rescan the tree.
 		releaseCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -398,7 +502,7 @@ func (h *localHub) build(ctx context.Context, id, route string, work localProjec
 		if !skipLocalDigests {
 			startDigests()
 		}
-		index, err = h.startIndex(ctx, id, work.binding, route, root.Name(), work.binding.Version, cap, nil, false)
+		index, err = h.startIndex(ctx, id, work.binding, route, root.Name(), work.binding.Version, cap, nil, false, helpPath)
 	}
 	if err != nil {
 		return nil, err
@@ -412,10 +516,20 @@ func (h *localHub) build(ctx context.Context, id, route string, work localProjec
 	if !os.SameFile(info, latest) {
 		return nil, errLocalRoot
 	}
-	return &localReceipt{index: index, rootInfo: info, digests: digests}, nil
+	return &localReceipt{
+		index:            index,
+		rootInfo:         info,
+		digests:          digests,
+		platformHelpPath: helpPath,
+		platformHelpHash: helpHash,
+	}, nil
 }
 
-func (h *localHub) startIndex(ctx context.Context, id string, binding localBinding, route, folder, version string, cap analyzerCapabilities, delta *indexDelta, trustExisting bool) (analyzerWorkspace, error) {
+func (h *localHub) startIndex(ctx context.Context, id string, binding localBinding, route, folder, version string, cap analyzerCapabilities, delta *indexDelta, trustExisting bool, platformHelpPath string) (analyzerWorkspace, error) {
+	helpPath := ""
+	if platformHelpPath != "" && slices.Contains(cap.IndexModes, platformHelpMode) {
+		helpPath = platformHelpPath
+	}
 	request := struct {
 		Generation            string      `json:"generation"`
 		OperationID           string      `json:"operationId"`
@@ -424,7 +538,8 @@ func (h *localHub) startIndex(ctx context.Context, id string, binding localBindi
 		SealedTree            bool        `json:"sealedTree"`
 		Delta                 *indexDelta `json:"delta,omitempty"`
 		TrustExistingSnapshot bool        `json:"trustExistingSnapshot"`
-	}{cap.Generation, rand.Text(), folder, version, false, delta, trustExisting}
+		PlatformHelpPath      string      `json:"platformHelpPath,omitempty"`
+	}{cap.Generation, rand.Text(), folder, version, false, delta, trustExisting, helpPath}
 	var result analyzerWorkspace
 	if sendErr := h.control.call(ctx, route+"/prepare", request, &result); sendErr != nil {
 		var err error

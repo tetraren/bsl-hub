@@ -18,7 +18,7 @@ services:
     security_opt: *security_opt
     cap_drop: *cap_drop
     logging: *logging
-    image: ${BSL_JAVA_IMAGE:-ghcr.io/tetraren/bslls-sqlite:0.2.30}
+    image: ${BSL_JAVA_IMAGE:-ghcr.io/tetraren/bslls-sqlite:0.2.31}
     user: "65532:65532"
     read_only: true
     mem_limit: ${BSL_MEM_LIMIT:-3758096384}
@@ -28,7 +28,7 @@ services:
         soft: 65536
         hard: 65536
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=256m,mode=1777
       - /run/bsl-sqlite-jni:rw,exec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
     environment:
       LANG: C.UTF-8
@@ -82,7 +82,7 @@ services:
     security_opt: *security_opt
     cap_drop: *cap_drop
     logging: *logging
-    image: ${BSL_HUB_IMAGE:-ghcr.io/tetraren/bsl-sync-hub:0.4.11}
+    image: ${BSL_HUB_IMAGE:-ghcr.io/tetraren/bsl-sync-hub:0.4.14}
     user: "65532:65532"
     read_only: true
     mem_limit: 96m

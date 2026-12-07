@@ -38,6 +38,7 @@ var errLocalRoot = errors.New("project folder is unavailable or has changed; ver
 type localBinding struct {
 	Name     string `json:"name"`
 	Root     string `json:"root"`
+	Kind     string `json:"kind,omitempty"`
 	Instance string `json:"instance"`
 	Version  string `json:"version"`
 	Deleting bool   `json:"deleting,omitempty"`
@@ -63,9 +64,11 @@ type localProject struct {
 }
 
 type localReceipt struct {
-	index    analyzerWorkspace
-	rootInfo fs.FileInfo
-	digests  map[string]string
+	index            analyzerWorkspace
+	rootInfo         fs.FileInfo
+	digests          map[string]string
+	platformHelpPath string
+	platformHelpHash string
 }
 
 type localHub struct {
@@ -262,8 +265,9 @@ func (h *localHub) projectStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *localHub) putProject(w http.ResponseWriter, r *http.Request) {
-	var input struct{ Name, Root string }
-	if !readLocalJSON(w, r, 16<<10, &input) || !projectPattern.MatchString(input.Name) {
+	var input struct{ Name, Root, Kind string }
+	if !readLocalJSON(w, r, 16<<10, &input) || !projectPattern.MatchString(input.Name) ||
+		(input.Kind != "" && input.Kind != platformHelpKind) {
 		http.Error(w, "invalid project name or registration", http.StatusBadRequest)
 		return
 	}
@@ -295,7 +299,7 @@ func (h *localHub) putProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "local project limit reached", http.StatusConflict)
 		return
 	}
-	if project != nil && sameLocalPath(project.binding.Root, folder) {
+	if project != nil && sameLocalPath(project.binding.Root, folder) && project.binding.Kind == input.Kind {
 		if project.binding.Name != input.Name {
 			binding := project.binding
 			binding.Name = input.Name
@@ -312,7 +316,7 @@ func (h *localHub) putProject(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	binding := localBinding{Name: input.Name, Root: folder, Instance: rand.Text(), Version: newLocalVersion()}
+	binding := localBinding{Name: input.Name, Root: folder, Kind: input.Kind, Instance: rand.Text(), Version: newLocalVersion()}
 	if project != nil {
 		binding.Instance, binding.Purge = project.binding.Instance, true
 	}

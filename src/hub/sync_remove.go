@@ -150,8 +150,17 @@ func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey, state syncSt
 	if err := syncDirectory(i.store.state, k.dir()); err != nil {
 		return err
 	}
-	if err := i.analyzer.releaseWorkspace(ctx, k, state, filepath.Join(i.store.workspaces.path, k.dir()), true); err != nil {
-		return err
+	folder := filepath.Join(i.store.workspaces.path, k.dir())
+	wasHelp := state.IndexMode == platformHelpMode
+	if !wasHelp {
+		if ok, _, _ := isPlatformHelpOnlyDir(folder); ok {
+			wasHelp = true
+		}
+	}
+	if state.IndexMode != platformHelpMode {
+		if err := i.analyzer.releaseWorkspace(ctx, k, state, folder, true); err != nil {
+			return err
+		}
 	}
 	if err := i.store.removeProjectFiles(k, state); err != nil {
 		return err
@@ -161,6 +170,9 @@ func (i *syncIndexer) finishRemoval(ctx context.Context, k syncKey, state syncSt
 	delete(i.resident, k)
 	delete(i.demand, k)
 	i.mu.Unlock()
+	if wasHelp {
+		i.signalOwnerProjects(k.owner, k.project)
+	}
 	return nil
 }
 

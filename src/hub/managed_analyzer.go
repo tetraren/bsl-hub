@@ -261,6 +261,7 @@ func (a *managedAnalyzer) release(ctx context.Context, k syncKey, state syncStat
 }
 
 func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState, folder string, delta *indexDelta,
+	platformHelpPath string, forceReload bool,
 	before func(analyzerCapabilities, string) error, onProgress func(string, int, int)) (analyzerWorkspace, error) {
 	route, err := controlWorkspace(k, state)
 	if err != nil {
@@ -278,7 +279,7 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 	if err != nil {
 		return current, err
 	}
-	if current.Phase == "ready" && current.PublishedVersion == version && fileURLPath(current.URI) == folder {
+	if !forceReload && current.Phase == "ready" && current.PublishedVersion == version && fileURLPath(current.URI) == folder {
 		return a.confirmReady(ctx, current, cap, version, folder)
 	}
 
@@ -304,6 +305,10 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 		trustExisting = true
 		expectedSnapshot = state.IndexSnapshot
 	}
+	helpPath := ""
+	if platformHelpPath != "" && slices.Contains(cap.IndexModes, platformHelpMode) {
+		helpPath = platformHelpPath
+	}
 	request := struct {
 		Generation            string      `json:"generation"`
 		OperationID           string      `json:"operationId"`
@@ -313,7 +318,8 @@ func (a *managedAnalyzer) build(ctx context.Context, k syncKey, state syncState,
 		Delta                 *indexDelta `json:"delta,omitempty"`
 		TrustExistingSnapshot bool        `json:"trustExistingSnapshot,omitempty"`
 		ExpectedSnapshot      string      `json:"expectedSnapshot,omitempty"`
-	}{cap.Generation, operation, folder, version, a.exclusiveRoot && state.HubCreated, delta, trustExisting, expectedSnapshot}
+		PlatformHelpPath      string      `json:"platformHelpPath,omitempty"`
+	}{cap.Generation, operation, folder, version, a.exclusiveRoot && state.HubCreated, delta, trustExisting, expectedSnapshot, helpPath}
 	if !resume {
 		sendErr := a.call(ctx, route+"/prepare", request, &current)
 		if sendErr != nil {

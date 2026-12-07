@@ -179,6 +179,10 @@ func (i *syncIndexer) status(k syncKey, state syncState) syncStatus {
 		if evicted {
 			result.IndexState = "evicted"
 		}
+		if state.IndexMode == platformHelpMode && i.receiptMatches(k, state) {
+			result.IndexState = "ready"
+			return result
+		}
 		switch result.IndexState {
 		case "ready":
 			if !i.receiptMatches(k, state) {
@@ -274,6 +278,54 @@ func (i *syncIndexer) notifyWaitersLocked(k syncKey) {
 	}
 }
 
+func (i *syncIndexer) ownerPlatformHelp(owner string) (string, string) {
+	if i.store == nil || i.store.workspaces == nil || owner == "" {
+		return "", ""
+	}
+	names, err := i.store.workspaces.projects(owner)
+	if err != nil {
+		return "", ""
+	}
+	var bestPath, bestHash string
+	var bestTime time.Time
+	for _, name := range names {
+		k := syncKey{owner, name}
+		state, err := i.store.load(k)
+		if err != nil || state.Deleting || state.Applying || state.WritingTree || len(state.Pending) > 0 || state.Revision == 0 {
+			continue
+		}
+		folder := filepath.Join(i.store.workspaces.path, k.dir())
+		ok, _, fp := isPlatformHelpOnlyDir(folder)
+		if !ok {
+			continue
+		}
+		var ts time.Time
+		if state.IndexedAt != nil {
+			ts = *state.IndexedAt
+		}
+		if bestPath == "" || ts.After(bestTime) || (ts.Equal(bestTime) && folder > bestPath) {
+			bestPath, bestHash, bestTime = folder, fp, ts
+		}
+	}
+	return bestPath, bestHash
+}
+
+func (i *syncIndexer) signalOwnerProjects(owner, excludeProject string) {
+	if i.store == nil || i.store.workspaces == nil || owner == "" {
+		return
+	}
+	names, err := i.store.workspaces.projects(owner)
+	if err != nil {
+		return
+	}
+	for _, name := range names {
+		if name == excludeProject {
+			continue
+		}
+		i.signal(syncKey{owner, name})
+	}
+}
+
 // An observation can only confirm a receipt for the tree that was actually
 // passed to the analyzer. The same path may name many revisions and instances.
 func (i *syncIndexer) receiptMatches(k syncKey, state syncState) bool {
@@ -281,9 +333,18 @@ func (i *syncIndexer) receiptMatches(k syncKey, state syncState) bool {
 		len(state.Pending) != 0 || state.Applying || state.WritingTree || state.Deleting || state.Evicted != 0 {
 		return false
 	}
+	if state.IndexMode == platformHelpMode {
+		folder := filepath.Join(i.store.workspaces.path, k.dir())
+		ok, _, fp := isPlatformHelpOnlyDir(folder)
+		return ok && fp == state.IndexSnapshot
+	}
 	if i.analyzer != nil && i.analyzer.managed != nil {
 		generation := i.analyzer.managed.generation.Load()
-		return generation != nil && *generation == state.ControlGeneration && digestPattern.MatchString(state.IndexSnapshot)
+		if generation == nil || *generation != state.ControlGeneration || !digestPattern.MatchString(state.IndexSnapshot) {
+			return false
+		}
+		helpPath, helpHash := i.ownerPlatformHelp(k.owner)
+		return state.PlatformHelpPath == helpPath && state.PlatformHelpHash == helpHash
 	}
 	return state.ControlGeneration == ""
 }
@@ -403,6 +464,13 @@ func (i *syncIndexer) changeProject(ctx context.Context, k syncKey, state syncSt
 }
 
 func (i *syncIndexer) reconcileManagedReceipt(ctx context.Context, k syncKey, state syncState) bool {
+	if state.IndexMode == platformHelpMode {
+		if i.receiptMatches(k, state) {
+			i.setReady(k, state.Revision)
+			return true
+		}
+		return false
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	control := i.analyzer.managed
@@ -500,6 +568,41 @@ func (i *syncIndexer) buildProject(ctx context.Context, k syncKey) {
 	if revision == 0 || !i.store.workspaces.hasProject(k.owner, k.project) {
 		return
 	}
+	folder := filepath.Join(i.store.workspaces.path, k.dir())
+	if ok, count, fp := isPlatformHelpOnlyDir(folder); ok {
+		lock := i.store.lock(k)
+		current, err := i.store.load(k)
+		if err != nil || current.Instance != state.Instance || current.Deleting ||
+			current.publishedRevision() != revision || current.WritingTree {
+			lock()
+			return
+		}
+		now := time.Now().UTC()
+		current.IndexGeneration = ""
+		current.ControlGeneration = ""
+		current.IndexSnapshot = fp
+		current.IndexVersion = state.versionAt(k, revision)
+		current.IndexMode = platformHelpMode
+		current.Documents = count
+		current.DocumentsRead = count
+		current.LastBuildDurationMs = 0
+		current.Attempt = nil
+		current.IndexRetryAt = time.Time{}
+		current.ConsecutiveFailures = 0
+		current.Evicted = 0
+		current.IndexedAt, current.IndexedRevision = &now, revision
+		err = i.store.save(k, current)
+		lock()
+		if err != nil {
+			log.Printf("sync platform help receipt project=%s instance=%s revision=%d: %v", k.project, state.Instance, revision, err)
+			i.setProgress(k, revision, "error")
+			return
+		}
+		log.Printf("sync platform help ready project=%s instance=%s revision=%d files=%d", k.project, state.Instance, revision, count)
+		i.setProgress(k, revision, "ready")
+		i.signalOwnerProjects(k.owner, k.project)
+		return
+	}
 	job, finish := i.jobs.startFor(ctx, k.owner, indexTimeout)
 	defer finish()
 	started := time.Now()
@@ -525,6 +628,8 @@ func (i *syncIndexer) buildProject(ctx context.Context, k syncKey) {
 	current.Documents = receipt.workspace.Documents
 	current.DocumentsRead = receipt.workspace.DocumentsRead
 	current.LastBuildDurationMs = max(int64(0), time.Since(started).Milliseconds())
+	current.PlatformHelpPath = receipt.platformHelpPath
+	current.PlatformHelpHash = receipt.platformHelpHash
 	if receipt.cost.PeakCgroup > 0 {
 		current.Measured = receipt.cost
 		if current.ModeCosts == nil {
@@ -652,6 +757,10 @@ func (i *syncIndexer) nextRevision(ctx context.Context, k syncKey, periodic bool
 		return state, false
 	}
 
+	if state.IndexMode == platformHelpMode && i.receiptMatches(k, state) {
+		i.setProgress(k, state.Revision, "ready")
+		return state, false
+	}
 	if progress.state == "ready" && progress.revision == state.Revision && !periodic && i.receiptMatches(k, state) &&
 		i.sameMetricGeneration(state) {
 		return state, false

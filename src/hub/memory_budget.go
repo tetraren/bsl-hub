@@ -88,9 +88,11 @@ type indexAttempt struct {
 }
 
 type indexReceipt struct {
-	generation string
-	workspace  analyzerWorkspace
-	cost       indexCost
+	generation       string
+	workspace        analyzerWorkspace
+	cost             indexCost
+	platformHelpPath string
+	platformHelpHash string
 }
 
 // The cgroup enforces its own limit, including reclaimable pages. An
@@ -387,12 +389,16 @@ func (i *syncIndexer) rebuild(ctx context.Context, k syncKey, state syncState) (
 	}
 
 	folder := filepath.Join(i.store.workspaces.path, k.dir())
+	helpPath, helpHash := i.ownerPlatformHelp(k.owner)
+	forceReload := state.PlatformHelpPath != helpPath || state.PlatformHelpHash != helpHash
 	var err error
 	if i.analyzer.managed != nil {
 		onProgress := func(stage string, current, total int) {
 			i.setStageProgress(k, revision, stage, current, total)
 		}
-		receipt.workspace, err = i.analyzer.managed.build(ctx, k, state, folder, delta, before, onProgress)
+		receipt.workspace, err = i.analyzer.managed.build(ctx, k, state, folder, delta, helpPath, forceReload, before, onProgress)
+		receipt.platformHelpPath = helpPath
+		receipt.platformHelpHash = helpHash
 	} else {
 		// Avoid taking down a resident workspace just to discover there is
 		// insufficient memory for a new registration.

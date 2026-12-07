@@ -111,6 +111,8 @@ type syncState struct {
 	Documents                int        `json:"documents,omitempty"`
 	DocumentsRead            int        `json:"documentsRead,omitempty"`
 	AnalyzerMemoryLimitBytes int64      `json:"analyzerMemoryLimitBytes,omitempty"`
+	PlatformHelpPath         string     `json:"platformHelpPath,omitempty"`
+	PlatformHelpHash         string     `json:"platformHelpHash,omitempty"`
 }
 
 func (s syncState) version(k syncKey) string {
@@ -140,6 +142,9 @@ func edtDescriptor(name string) bool {
 }
 
 func syncFileLimit(name string) int64 {
+	if isPlatformHelpFile(name) {
+		return maxXMLBytes
+	}
 	if edtDescriptor(name) || strings.EqualFold(name, "DT-INF/PROJECT.PMF") {
 		return maxXMLBytes
 	}

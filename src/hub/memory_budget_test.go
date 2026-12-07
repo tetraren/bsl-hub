@@ -214,7 +214,7 @@ func TestManagedReleasePollsUntilAbsentAndBuildSendsFastRestore(t *testing.T) {
 	// Next GET workspace returns absent so build proceeds to prepare.
 	lastOp.Store("")
 	releasePolls.Store(3) // forces absent on initial workspace check
-	ws, err := managed.build(t.Context(), k, state, folder, nil,
+	ws, err := managed.build(t.Context(), k, state, folder, nil, "", false,
 		func(analyzerCapabilities, string) error { return nil },
 		func(stage string, cur, total int) { stages = append(stages, stage) })
 	if err != nil {
