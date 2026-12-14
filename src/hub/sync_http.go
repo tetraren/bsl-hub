@@ -25,6 +25,7 @@ type syncAPI struct {
 	auth      *guard
 	dir       *directory
 	index     *syncIndexer
+	data      *dataHub
 	upload    chan struct{}
 }
 
@@ -80,6 +81,46 @@ func (a *syncAPI) routes(mux *http.ServeMux, base string) {
 	v1.HandleFunc("PUT "+base+"/v1/batch", a.batch)
 	v1.HandleFunc("POST "+base+"/v1/commit", a.commit)
 	v1.HandleFunc("GET "+base+"/v1/status", a.status)
+	v1.HandleFunc("GET "+base+dataRelaySyncSubpath, func(w http.ResponseWriter, r *http.Request) {
+		if a.data == nil {
+			http.Error(w, "data relay unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		user, _ := currentIdentity(r.Context())
+		a.data.handleRelayHTTP(user.subject, w, r)
+	})
+	v1.HandleFunc("GET "+base+"/v1/data-sources", func(w http.ResponseWriter, r *http.Request) {
+		if a.data == nil {
+			writeSyncJSON(w, http.StatusOK, map[string]any{"direct_enabled": false, "sources": []dataSourceManageItem{}})
+			return
+		}
+		user, _ := currentIdentity(r.Context())
+		a.data.handleListManageHTTP(user.subject, w, r)
+	})
+	v1.HandleFunc("POST "+base+"/v1/data-sources/test", func(w http.ResponseWriter, r *http.Request) {
+		if a.data == nil {
+			writeSyncJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "data hub unavailable"})
+			return
+		}
+		user, _ := currentIdentity(r.Context())
+		a.data.handleTestDirectHTTP(user.subject, w, r)
+	})
+	v1.HandleFunc("PUT "+base+"/v1/data-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if a.data == nil {
+			writeSyncJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "data hub unavailable"})
+			return
+		}
+		user, _ := currentIdentity(r.Context())
+		a.data.handlePutDirectHTTP(user.subject, r.PathValue("id"), w, r)
+	})
+	v1.HandleFunc("DELETE "+base+"/v1/data-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if a.data == nil {
+			writeSyncJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "data hub unavailable"})
+			return
+		}
+		user, _ := currentIdentity(r.Context())
+		a.data.handleDeleteDirectHTTP(user.subject, r.PathValue("id"), w, r)
+	})
 	mux.Handle(base+"/v1/", a.auth.authorize(http.NewCrossOriginProtection().Handler(v1)))
 }
 

@@ -32,6 +32,8 @@ type managedMCPScope struct {
 	owner, route, project string
 	projects              *string
 	session               string
+	isToolsList           bool
+	injectDataTools       bool
 }
 
 func (a *managedAnalyzer) signSession(scope managedMCPScope, id string) string {
@@ -84,6 +86,13 @@ func (a *managedAnalyzer) proxy(target *url.URL) *httputil.ReverseProxy {
 				return errors.New("missing authenticated MCP scope")
 			}
 			response.Header.Set("Mcp-Session-Id", a.signSession(scope, id))
+		}
+		if response.Request != nil {
+			if scope, ok := response.Request.Context().Value(managedMCPKey{}).(managedMCPScope); ok && scope.isToolsList && scope.injectDataTools {
+				if err := injectDataToolsResponse(response); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
@@ -184,4 +193,14 @@ func (a *syncAPI) managedRead(ctx context.Context, w http.ResponseWriter, mcp mc
 
 func withManagedScope(r *http.Request, scope managedMCPScope) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), managedMCPKey{}, scope))
+}
+
+// rejectStandaloneSSE tells Streamable HTTP MCP clients that this endpoint does
+// not offer a standalone GET SSE stream (MCP spec §2.2.3, RFC 9110 §15.5.6).
+// BSLLSmod's Spring WebMVC SSE handler holds GET /mcp without flushing response
+// headers until an event is emitted, which hangs clients such as Go MCP SDK
+// during Connect() because hub-managed mode emits no unsolicited notifications.
+func rejectStandaloneSSE(w http.ResponseWriter) {
+	w.Header().Set("Allow", "POST, DELETE")
+	http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 }

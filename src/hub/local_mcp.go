@@ -14,6 +14,10 @@ import (
 
 func (h *localHub) mcp(proxy http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			rejectStandaloneSSE(w)
+			return
+		}
 		scope := managedMCPScope{owner: localOwner, route: localMCPRoute}
 		if signed := r.Header.Get("Mcp-Session-Id"); signed != "" {
 			session, ok := h.control.openSession(scope, signed)
@@ -35,8 +39,17 @@ func (h *localHub) mcp(proxy http.Handler) http.HandlerFunc {
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			if envelope.Method == "tools/call" && !h.scopeTool(w, envelope, &scope) {
-				return
+			if envelope.Method == "tools/list" && h.dataHub != nil {
+				scope.isToolsList = true
+				scope.injectDataTools = true
+			}
+			if envelope.Method == "tools/call" {
+				if h.dataHub != nil && h.dataHub.handleMCPToolCall(w, r, localOwner, body) {
+					return
+				}
+				if !h.scopeTool(w, envelope, &scope) {
+					return
+				}
 			}
 		}
 		proxy.ServeHTTP(w, withManagedScope(r, scope))

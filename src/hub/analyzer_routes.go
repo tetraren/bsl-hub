@@ -111,75 +111,101 @@ func registerAnalyzerRoutes(ctx context.Context, mux *http.ServeMux, base *url.U
 		if managed {
 			backend = control.proxy(target)
 		}
-		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user, _ := currentIdentity(r.Context())
-			if p.Owner == "" && p.ID == "default" && !managed {
-				legacy.ServeHTTP(w, r)
-				return
-			}
-			if p.Owner != "" && p.Owner != user.subject {
-				http.Error(w, "analyzer unavailable for this identity", http.StatusForbidden)
-				return
-			}
-			if !p.current(store) {
-				http.Error(w, "project revision unavailable", http.StatusConflict)
-				return
-			}
-			scope := managedMCPScope{owner: user.subject, route: u.Path}
-			if managed {
-				if signed := r.Header.Get("Mcp-Session-Id"); signed != "" {
-					id, ok := control.openSession(scope, signed)
-					if !ok {
-						http.Error(w, "MCP session unavailable", http.StatusNotFound)
-						return
-					}
-					scope.session = id
-				}
-			}
-			if r.Method == http.MethodPost {
-				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-				if err != nil {
-					http.Error(w, "invalid or oversized MCP request", http.StatusRequestEntityTooLarge)
-					return
-				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				var envelope mcpEnvelope
-				decodeErr := json.Unmarshal(body, &envelope)
-				if managed {
-					if decodeErr != nil {
-						http.Error(w, "invalid MCP request", http.StatusBadRequest)
-						return
-					}
-					unlock, ok := syncAPI.managedRead(r.Context(), w, envelope, &scope)
-					if !ok {
-						return
-					}
-					defer unlock()
-				} else if syncAPI != nil && (decodeErr != nil || (envelope.Method != "initialize" && envelope.Method != "tools/list" && !strings.HasPrefix(envelope.Method, "notifications/"))) {
-					unlock := p.readView(syncAPI.store)
-					if unlock == nil {
-						http.Error(w, "project publication in progress", http.StatusServiceUnavailable)
-						return
-					}
-					defer unlock()
-					if p.ID == "default" && syncAPI.index != nil {
-						if syncAPI.index.buildingFor(p.Owner) {
-							http.Error(w, "project index is in progress", http.StatusServiceUnavailable)
-							return
-						}
-						syncAPI.index.touchOwner(p.Owner)
-					}
-				}
-			}
-			if managed {
-				r = withManagedScope(r, scope)
-			}
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-			backend.ServeHTTP(w, r)
-		})
+		h := analyzerProfileHandler(p, u, managed, backend, legacy, store, control, syncAPI)
 		mux.Handle(u.Path, g.authorize(http.NewCrossOriginProtection().Handler(http.MaxBytesHandler(h, 1<<20))))
 	}
 	return nil
+}
+
+func analyzerProfileHandler(
+	p analyzerProfile,
+	u *url.URL,
+	managed bool,
+	backend http.Handler,
+	legacy http.Handler,
+	store *syncStore,
+	control *managedAnalyzer,
+	syncAPI *syncAPI,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, _ := currentIdentity(r.Context())
+		if p.Owner == "" && p.ID == "default" && !managed {
+			legacy.ServeHTTP(w, r)
+			return
+		}
+		if p.Owner != "" && p.Owner != user.subject {
+			http.Error(w, "analyzer unavailable for this identity", http.StatusForbidden)
+			return
+		}
+		if !p.current(store) {
+			http.Error(w, "project revision unavailable", http.StatusConflict)
+			return
+		}
+		if r.Method == http.MethodGet {
+			rejectStandaloneSSE(w)
+			return
+		}
+		scope := managedMCPScope{owner: user.subject, route: u.Path}
+		if managed {
+			if signed := r.Header.Get("Mcp-Session-Id"); signed != "" {
+				id, ok := control.openSession(scope, signed)
+				if !ok {
+					http.Error(w, "MCP session unavailable", http.StatusNotFound)
+					return
+				}
+				scope.session = id
+			}
+		}
+		if r.Method == http.MethodPost {
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err != nil {
+				http.Error(w, "invalid or oversized MCP request", http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var envelope mcpEnvelope
+			decodeErr := json.Unmarshal(body, &envelope)
+			if decodeErr == nil && syncAPI != nil && syncAPI.data != nil {
+				if envelope.Method == "tools/list" {
+					scope.isToolsList = true
+					scope.injectDataTools = true
+				}
+				if envelope.Method == "tools/call" && syncAPI.data.handleMCPToolCall(w, r, user.subject, body) {
+					return
+				}
+			}
+			if managed {
+				if decodeErr != nil {
+					http.Error(w, "invalid MCP request", http.StatusBadRequest)
+					return
+				}
+				unlock, ok := syncAPI.managedRead(r.Context(), w, envelope, &scope)
+				if !ok {
+					return
+				}
+				defer unlock()
+			} else if syncAPI != nil && (decodeErr != nil || (envelope.Method != "initialize" && envelope.Method != "tools/list" && !strings.HasPrefix(envelope.Method, "notifications/"))) {
+				unlock := p.readView(syncAPI.store)
+				if unlock == nil {
+					http.Error(w, "project publication in progress", http.StatusServiceUnavailable)
+					return
+				}
+				defer unlock()
+				if p.ID == "default" && syncAPI.index != nil {
+					if syncAPI.index.buildingFor(p.Owner) {
+						http.Error(w, "project index is in progress", http.StatusServiceUnavailable)
+						return
+					}
+					syncAPI.index.touchOwner(p.Owner)
+				}
+			}
+		}
+		if managed {
+			r = withManagedScope(r, scope)
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		backend.ServeHTTP(w, r)
+	}
 }
 
 func (p analyzerProfile) readView(store *syncStore) func() {

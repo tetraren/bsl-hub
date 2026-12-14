@@ -44,12 +44,18 @@ func openLocalHub(dataPath string, control *managedAnalyzer) (*localHub, error) 
 	if raw := strings.TrimSpace(strings.ToLower(os.Getenv("BSL_LOCAL_VERIFY_ON_START"))); raw == "0" || raw == "false" {
 		verifyOnStart = false
 	}
+	dh := newDataHub()
+	if err := dh.loadDirectFromEnv(); err != nil {
+		state.Close()
+		return nil, err
+	}
 	h := &localHub{
 		projects:      make(map[string]*localProject),
 		data:          state,
 		dataPath:      dataPath,
 		wake:          make(chan struct{}, 1),
 		control:       control,
+		dataHub:       dh,
 		verifyOnStart: verifyOnStart,
 	}
 	if err := h.loadBindings(); err != nil {

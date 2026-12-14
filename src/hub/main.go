@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var hubVersion = "0.4.14"
+var hubVersion = "0.4.15"
 
 func env(key string) string {
 	value := os.Getenv(key)
@@ -78,7 +78,18 @@ func main() {
 	}
 	tools := &toolsForWorkspace{auth: auth, directory: directory, store: store, analysis: bsl}
 	indexStopped := make(chan struct{})
+	data := newDataHub()
+	if err := data.configureDirectAllowlist(os.Getenv("BSL_DATA_DIRECT_ALLOW_ORIGINS")); err != nil {
+		log.Fatal(err)
+	}
+	if err := data.loadDirectFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	if err := data.initUserDirectStore(os.Getenv("SYNC_STATE_ROOT"), os.Getenv("BSL_DATA_KEY_FILE")); err != nil {
+		log.Fatal(err)
+	}
 	if syncAPI != nil {
+		syncAPI.data = data
 		defer syncAPI.store.state.Close()
 		tools.index = syncAPI.index
 		bsl.budget = syncAPI.index.budget

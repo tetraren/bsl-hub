@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.15] - 2026-12-14
+- Добавлено подключение живых информационных баз 1С в режиме чтения (инструменты `bsl_data_list`, `bsl_data_info`, `bsl_data_query` через расширение `BSLDataMCP.cfe`): локальный и серверный WebSocket-ретранслятор, а также прямые HTTPS-подключения пользователей с защитой от SSRF и allowlist.
+- Исправлено подключение Streamable HTTP MCP-клиентов (включая Antigravity и Go MCP SDK): `GET /mcp` теперь отвечает `405 Method Not Allowed` (`Allow: POST, DELETE`) вместо удержания открытого SSE-потока без заголовков.
+- В шаблоне `deploy/.env.tmpl` пути каталогов переведены с `/opt/bsl/prototype` на `/opt/bsl/system`.
+
 ## [0.4.14] - 2026-12-08
 - Добавлена поддержка репозитория справки платформы 1С (`platform_help` / `platform-help`, файлы `shcntx_ru.hbk` и опциональные `shcntx_root`/`shlang_*`/`shquery_*`) в серверном и локальном режимах: репозиторий справки не занимает память JVM, скрыт из `list_workspace_folders` и автоматически привязывается ко всем BSL-проектам владельца через `platformHelpPath` и `fast-restore`.
 

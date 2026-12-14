@@ -78,6 +78,7 @@ type localHub struct {
 	dataPath      string
 	wake          chan struct{}
 	control       *managedAnalyzer
+	dataHub       *dataHub
 	verifyOnStart bool
 }
 
@@ -147,6 +148,12 @@ func (h *localHub) handler(proxy http.Handler) http.Handler {
 	mux.HandleFunc("PUT "+localRoute, h.guard(h.putProject))
 	mux.HandleFunc("DELETE "+localRoute, h.guard(h.deleteProject))
 	mux.HandleFunc("POST "+localRoute+"/refresh", h.guard(h.refreshProject))
+	if h.dataHub != nil {
+		mux.HandleFunc("GET "+dataRelayLocalRoute, h.guard(func(w http.ResponseWriter, r *http.Request) {
+			h.dataHub.handleRelayHTTP(localOwner, w, r)
+		}))
+		mux.HandleFunc("GET "+dataSourcesLocalAPI, h.guard(h.dataHub.handleDataSourcesHTTP(localOwner)))
+	}
 	// Local MCP endpoint is consumed directly by local AI harnesses on 127.0.0.1
 	// without the internal control token; Host/Origin loopback checks still apply,
 	// and managedAnalyzer.proxy injects X-BSL-Hub-Token when forwarding to BSLLSmod.

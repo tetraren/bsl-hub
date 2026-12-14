@@ -169,3 +169,66 @@ func TestProfileIsolationAndProxyTransport(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+func TestAnalyzerRouteRejectsStandaloneSSE(t *testing.T) {
+	const owner = "11111111-1111-4111-8111-111111111111"
+	var upstreamSawGet atomic.Bool
+	var upstreamDeleteSession string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			upstreamSawGet.Store(true)
+			<-r.Context().Done()
+			return
+		}
+		if r.Method == http.MethodDelete {
+			upstreamDeleteSession = r.Header.Get("Mcp-Session-Id")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	target, _ := url.Parse(upstream.URL + "/mcp")
+	routeURL, _ := url.Parse("https://example.org/bsl/mcp")
+	control := &managedAnalyzer{token: "secret-token"}
+	h := analyzerProfileHandler(
+		analyzerProfile{ID: "default", Endpoint: target.String()},
+		routeURL,
+		true,
+		control.proxy(target),
+		nil,
+		nil,
+		control,
+		nil,
+	)
+
+	req := httptest.NewRequest(http.MethodGet, "https://example.org/bsl/mcp", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	req = req.WithContext(context.WithValue(req.Context(), identityKey{}, identity{subject: owner, bearer: "tok"}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /bsl/mcp status=%d, want 405", rec.Code)
+	}
+	if got := rec.Header().Get("Allow"); got != "POST, DELETE" {
+		t.Fatalf("GET /bsl/mcp Allow=%q, want %q", got, "POST, DELETE")
+	}
+	if upstreamSawGet.Load() {
+		t.Fatal("upstream unexpectedly received GET /mcp")
+	}
+
+	signed := control.signSession(managedMCPScope{owner: owner, route: routeURL.Path}, "srv-sess-1")
+	delReq := httptest.NewRequest(http.MethodDelete, "https://example.org/bsl/mcp", nil)
+	delReq.Header.Set("Mcp-Session-Id", signed)
+	delReq = delReq.WithContext(context.WithValue(delReq.Context(), identityKey{}, identity{subject: owner, bearer: "tok"}))
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /bsl/mcp status=%d, want 200", delRec.Code)
+	}
+	if upstreamDeleteSession != "srv-sess-1" {
+		t.Fatalf("DELETE /bsl/mcp upstream Mcp-Session-Id=%q, want %q", upstreamDeleteSession, "srv-sess-1")
+	}
+}
