@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var hubVersion = "0.4.16"
+var hubVersion = "0.4.17"
 
 func env(key string) string {
 	value := os.Getenv(key)
@@ -79,6 +79,9 @@ func main() {
 	tools := &toolsForWorkspace{auth: auth, directory: directory, store: store, analysis: bsl}
 	indexStopped := make(chan struct{})
 	data := newDataHub()
+	if err := data.initPrivacyFromEnv(os.Getenv("SYNC_STATE_ROOT")); err != nil {
+		log.Fatal(err)
+	}
 	if err := data.configureDirectAllowlist(os.Getenv("BSL_DATA_DIRECT_ALLOW_ORIGINS")); err != nil {
 		log.Fatal(err)
 	}

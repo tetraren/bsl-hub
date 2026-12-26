@@ -56,6 +56,8 @@ type directSource struct {
 	platformVersion    string
 	configName         string
 	configVersion      string
+	extensionVersion   string
+	protocolVersion    int
 	t1Default          time.Duration
 	t2Timeout          time.Duration
 	quarantineDuration time.Duration
@@ -67,10 +69,11 @@ type dataHub struct {
 	userDirect  map[string]map[string]*directSource // owner -> id -> user-managed direct source
 	relays      map[string][]*relayClient           // owner -> active relay clients
 	genSeq      atomic.Int64
-	httpCli     *http.Client                        // for static admin direct sources
-	safeHTTPCli *http.Client                        // SSRF-safe client for user-managed direct sources
+	httpCli     *http.Client // for static admin direct sources
+	safeHTTPCli *http.Client // SSRF-safe client for user-managed direct sources
 	validateURL func(string) (string, string, error)
 	store       *directFileStore
+	privacy     *dataPrivacyEngine
 }
 
 func newDataHub() *dataHub {
@@ -87,7 +90,29 @@ func newDataHub() *dataHub {
 		},
 		safeHTTPCli: newSafeDirectHTTPClient(),
 		validateURL: validateUserDirectURL,
+		privacy:     newDefaultDataPrivacyEngine(),
 	}
+}
+
+func (d *dataHub) initPrivacyFromEnv(stateDir string) error {
+	eng, err := loadDataPrivacyEngineFromEnv(stateDir)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.privacy = eng
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *dataHub) privacyEngine() *dataPrivacyEngine {
+	d.mu.RLock()
+	eng := d.privacy
+	d.mu.RUnlock()
+	if eng == nil {
+		return newDefaultDataPrivacyEngine()
+	}
+	return eng
 }
 
 func (d *dataHub) configureDirectAllowlist(rawOrigins string) error {
@@ -149,6 +174,8 @@ func (d *dataHub) initUserDirectStore(stateRoot, keyFile string) error {
 				Repositories:   slices.Clone(rec.Repositories),
 				TimeoutSeconds: rec.TimeoutSeconds,
 				ExpectedIBID:   rec.ExpectedIBID,
+				PrivacyMode:    rec.PrivacyMode,
+				MaskColumns:    slices.Clone(rec.MaskColumns),
 			},
 			displayURL:         rec.URL,
 			password:           pwd,
@@ -218,6 +245,11 @@ func (d *dataHub) registerDirect(cfg directDataSourceConfig) error {
 	if cfg.Name == "" {
 		cfg.Name = cfg.ID
 	}
+	normPrivacy, err := normalizePrivacyModeInput(cfg.PrivacyMode)
+	if err != nil {
+		return fmt.Errorf("direct data source %q: %w", cfg.ID, err)
+	}
+	cfg.PrivacyMode = normPrivacy
 	ds := &directSource{
 		cfg:                cfg,
 		displayURL:         cfg.URL,
@@ -270,17 +302,58 @@ func (d *dataHub) listSources(owner string) []dataSourceInfo {
 	return out
 }
 
+func (d *dataHub) listSourcesForMCP(owner string) []dataSourceInfo {
+	eng := d.privacyEngine()
+	raw := d.listSources(owner)
+	d.mu.RLock()
+	expected := make(map[string]string, len(raw))
+	for _, s := range raw {
+		if ds := d.userDirect[owner][s.ID]; ds != nil {
+			expected[s.ID] = ds.cfg.ExpectedIBID
+		} else if ds := d.direct[s.ID]; ds != nil {
+			expected[s.ID] = ds.cfg.ExpectedIBID
+		}
+	}
+	d.mu.RUnlock()
+	for i := range raw {
+		raw[i] = eng.sanitizeSourceInfo(raw[i], expected[raw[i].ID])
+	}
+	return raw
+}
+
+func (d *dataHub) hasMaskedSources(owner string) bool {
+	eng := d.privacyEngine()
+	if eng.enforced() {
+		return true
+	}
+	sources := d.listSources(owner)
+	if len(sources) == 0 {
+		return eng.effectiveMode("") == dataPrivacyModeMasked
+	}
+	for _, s := range sources {
+		if eng.effectiveMode(s.PrivacyMode) == dataPrivacyModeMasked {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *dataHub) listManageSources(owner string) []dataSourceManageItem {
+	eng := d.privacyEngine()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	seen := make(map[string]dataSourceManageItem)
 	for _, ds := range d.direct {
 		item := ds.manageSnapshot(false)
+		item.PrivacyMode = eng.effectiveMode(item.PrivacyMode)
+		item.PrivacyEnforced = eng.enforced()
 		seen[item.ID] = item
 	}
 	for _, ds := range d.userDirect[owner] {
 		item := ds.manageSnapshot(true)
+		item.PrivacyMode = eng.effectiveMode(item.PrivacyMode)
+		item.PrivacyEnforced = eng.enforced()
 		seen[item.ID] = item
 	}
 	for _, rc := range d.relays[owner] {
@@ -295,11 +368,16 @@ func (d *dataHub) listManageSources(owner string) []dataSourceManageItem {
 				Kind:              info.Kind,
 				Transport:         "relay",
 				Repositories:      slices.Clone(info.Repositories),
+				PrivacyMode:       eng.effectiveMode(info.PrivacyMode),
+				PrivacyEnforced:   eng.enforced(),
+				MaskColumns:       slices.Clone(info.MaskColumns),
 				State:             info.State,
 				InfobaseID:        info.InfobaseID,
 				PlatformVersion:   info.PlatformVersion,
 				ConfigName:        info.ConfigName,
 				ConfigVersion:     info.ConfigVersion,
+				ExtensionVersion:  info.ExtensionVersion,
+				ProtocolVersion:   info.ProtocolVersion,
 				RetryAfterSeconds: info.RetryAfterSeconds,
 				LastError:         info.LastError,
 			}
@@ -355,6 +433,8 @@ func (d *dataHub) buildStoredRecordsLocked() ([]storedDirectRecord, error) {
 				TimeoutSeconds: ds.cfg.TimeoutSeconds,
 				Paused:         ds.paused,
 				ExpectedIBID:   ds.cfg.ExpectedIBID,
+				PrivacyMode:    ds.cfg.PrivacyMode,
+				MaskColumns:    slices.Clone(ds.cfg.MaskColumns),
 			})
 			ds.mu.Unlock()
 		}
@@ -386,6 +466,16 @@ func (d *dataHub) upsertUserDirect(owner, id string, req directSourcePutRequest)
 	for _, r := range req.Repositories {
 		if s := strings.TrimSpace(r); s != "" {
 			repos = append(repos, s)
+		}
+	}
+	normPrivacy, err := normalizePrivacyModeInput(req.PrivacyMode)
+	if err != nil {
+		return dataSourceManageItem{}, http.StatusBadRequest, err
+	}
+	var maskCols []string
+	for _, mc := range req.MaskColumns {
+		if s := strings.TrimSpace(mc); s != "" {
+			maskCols = append(maskCols, s)
 		}
 	}
 
@@ -443,6 +533,8 @@ func (d *dataHub) upsertUserDirect(owner, id string, req directSourcePutRequest)
 			Username:       username,
 			Repositories:   repos,
 			TimeoutSeconds: t1Sec,
+			PrivacyMode:    normPrivacy,
+			MaskColumns:    maskCols,
 		},
 		displayURL:         displayURL,
 		password:           newPwd,
@@ -487,7 +579,14 @@ func (d *dataHub) upsertUserDirect(owner, id string, req directSourcePutRequest)
 		}
 		return dataSourceManageItem{}, http.StatusInternalServerError, err
 	}
-	return nextDS.manageSnapshot(true), http.StatusOK, nil
+	eng := d.privacy
+	if eng == nil {
+		eng = newDefaultDataPrivacyEngine()
+	}
+	item := nextDS.manageSnapshot(true)
+	item.PrivacyMode = eng.effectiveMode(item.PrivacyMode)
+	item.PrivacyEnforced = eng.enforced()
+	return item, http.StatusOK, nil
 }
 
 func (d *dataHub) deleteUserDirect(owner, id string) (int, error) {
@@ -574,12 +673,15 @@ func (d *dataHub) testUserDirect(ctx context.Context, owner string, req directSo
 }
 
 func (d *dataHub) handleListManageHTTP(owner string, w http.ResponseWriter, _ *http.Request) {
+	eng := d.privacyEngine()
 	d.mu.RLock()
 	directEnabled := d.store != nil
 	d.mu.RUnlock()
 	writeSyncJSON(w, http.StatusOK, map[string]any{
-		"direct_enabled": directEnabled,
-		"sources":        d.listManageSources(owner),
+		"direct_enabled":   directEnabled,
+		"privacy_policy":   eng.policy,
+		"privacy_enforced": eng.enforced(),
+		"sources":          d.listManageSources(owner),
 	})
 }
 
@@ -820,18 +922,45 @@ func (d *dataHub) execute(ctx context.Context, owner, sourceID, operation string
 	if sourceID == "" {
 		return dataCallResult{OK: false, ErrorCode: "invalid_request", Error: "data_source_id is required"}
 	}
+	eng := d.privacyEngine()
 	d.mu.RLock()
 	userDS := d.userDirect[owner][sourceID]
 	staticDS := d.direct[sourceID]
 	d.mu.RUnlock()
+
+	applyPrivacy := func(res dataCallResult, expectedIBID, cachedIBID, cachedExtVer, requestedMode string, maskCols []string) dataCallResult {
+		switch operation {
+		case "query":
+			return eng.transformQueryResult(res, sourceID, expectedIBID, cachedIBID, cachedExtVer, requestedMode, maskCols)
+		case "ping":
+			return eng.transformPingResult(res, sourceID, expectedIBID, requestedMode)
+		default:
+			return res
+		}
+	}
+
 	if userDS != nil {
-		return userDS.execute(ctx, operation, q)
+		res := userDS.execute(ctx, operation, q)
+		userDS.mu.Lock()
+		expectedIBID, cachedIBID, cachedExtVer := userDS.cfg.ExpectedIBID, userDS.infobaseID, userDS.extensionVersion
+		reqMode, maskCols := userDS.cfg.PrivacyMode, slices.Clone(userDS.cfg.MaskColumns)
+		userDS.mu.Unlock()
+		return applyPrivacy(res, expectedIBID, cachedIBID, cachedExtVer, reqMode, maskCols)
 	}
 	if rc, ok := d.findRelay(owner, sourceID); ok {
-		return d.executeRelay(ctx, rc, sourceID, operation, q)
+		rc.mu.Lock()
+		srcInfo := rc.sources[sourceID]
+		rc.mu.Unlock()
+		res := d.executeRelay(ctx, rc, sourceID, operation, q)
+		return applyPrivacy(res, "", srcInfo.InfobaseID, srcInfo.ExtensionVersion, srcInfo.PrivacyMode, srcInfo.MaskColumns)
 	}
 	if staticDS != nil {
-		return staticDS.execute(ctx, operation, q)
+		res := staticDS.execute(ctx, operation, q)
+		staticDS.mu.Lock()
+		expectedIBID, cachedIBID, cachedExtVer := staticDS.cfg.ExpectedIBID, staticDS.infobaseID, staticDS.extensionVersion
+		reqMode, maskCols := staticDS.cfg.PrivacyMode, slices.Clone(staticDS.cfg.MaskColumns)
+		staticDS.mu.Unlock()
+		return applyPrivacy(res, expectedIBID, cachedIBID, cachedExtVer, reqMode, maskCols)
 	}
 	return dataCallResult{
 		OK:           false,
@@ -865,6 +994,12 @@ func (d *dataHub) executeRelay(ctx context.Context, rc *relayClient, sourceID, o
 	rc.pending[reqID] = p
 	rc.mu.Unlock()
 
+	var relayQ *dataQueryInput
+	if q != nil {
+		qCopy := *q
+		qCopy.ProtocolVersion = dataRequiredProtocolV2
+		relayQ = &qCopy
+	}
 	frame := dataRelayFrame{
 		Type:         "execute",
 		RequestID:    reqID,
@@ -872,7 +1007,7 @@ func (d *dataHub) executeRelay(ctx context.Context, rc *relayClient, sourceID, o
 		Generation:   rc.generation,
 		Operation:    operation,
 		DeadlineMs:   deadline.UnixMilli(),
-		Query:        q,
+		Query:        relayQ,
 	}
 	if err := rc.send(frame); err != nil {
 		rc.mu.Lock()
@@ -943,6 +1078,10 @@ func (ds *directSource) snapshot() dataSourceInfo {
 		PlatformVersion:   ds.platformVersion,
 		ConfigName:        ds.configName,
 		ConfigVersion:     ds.configVersion,
+		ExtensionVersion:  ds.extensionVersion,
+		ProtocolVersion:   ds.protocolVersion,
+		PrivacyMode:       ds.cfg.PrivacyMode,
+		MaskColumns:       slices.Clone(ds.cfg.MaskColumns),
 		RetryAfterSeconds: retryAfter,
 		LastError:         ds.lastError,
 	}
@@ -961,11 +1100,15 @@ func (ds *directSource) manageSnapshot(includeOwnerMeta bool) dataSourceManageIt
 		Paused:            ds.paused,
 		Repositories:      info.Repositories,
 		TimeoutSeconds:    ds.cfg.TimeoutSeconds,
+		PrivacyMode:       ds.cfg.PrivacyMode,
+		MaskColumns:       slices.Clone(ds.cfg.MaskColumns),
 		State:             info.State,
 		InfobaseID:        info.InfobaseID,
 		PlatformVersion:   info.PlatformVersion,
 		ConfigName:        info.ConfigName,
 		ConfigVersion:     info.ConfigVersion,
+		ExtensionVersion:  info.ExtensionVersion,
+		ProtocolVersion:   info.ProtocolVersion,
 		RetryAfterSeconds: info.RetryAfterSeconds,
 		LastError:         info.LastError,
 	}
@@ -1133,9 +1276,10 @@ func (ds *directSource) doHTTP(ctx context.Context, operation string, q *dataQue
 			maxBytes = dataHardMaxBytes
 		}
 		payload := map[string]any{
-			"text":      q.Text,
-			"max_rows":  maxRows,
-			"max_bytes": maxBytes,
+			"text":             q.Text,
+			"max_rows":         maxRows,
+			"max_bytes":        maxBytes,
+			"protocol_version": dataRequiredProtocolV2,
 		}
 		if len(q.Params) > 0 {
 			payload["params"] = q.Params
@@ -1193,12 +1337,14 @@ func (ds *directSource) doHTTP(ctx context.Context, operation string, q *dataQue
 	isJSON := strings.Contains(ct, "application/json")
 	if isJSON && json.Valid(raw) {
 		var envelope struct {
-			OK              *bool  `json:"ok"`
-			Error           string `json:"error"`
-			InfobaseID      string `json:"infobase_id"`
-			PlatformVersion string `json:"platform_version"`
-			ConfigName      string `json:"config_name"`
-			ConfigVersion   string `json:"config_version"`
+			OK               *bool  `json:"ok"`
+			Error            string `json:"error"`
+			InfobaseID       string `json:"infobase_id"`
+			PlatformVersion  string `json:"platform_version"`
+			ConfigName       string `json:"config_name"`
+			ConfigVersion    string `json:"config_version"`
+			ExtensionVersion string `json:"extension_version"`
+			ProtocolVersion  int    `json:"protocol_version"`
 		}
 		if json.Unmarshal(raw, &envelope) == nil && envelope.OK != nil {
 			if operation == "ping" && *envelope.OK {
@@ -1216,6 +1362,20 @@ func (ds *directSource) doHTTP(ctx context.Context, operation string, q *dataQue
 				ds.platformVersion = envelope.PlatformVersion
 				ds.configName = envelope.ConfigName
 				ds.configVersion = envelope.ConfigVersion
+				ds.extensionVersion = envelope.ExtensionVersion
+				ds.protocolVersion = envelope.ProtocolVersion
+				ds.mu.Unlock()
+			} else if operation == "query" && *envelope.OK {
+				ds.mu.Lock()
+				if ds.infobaseID == "" && envelope.InfobaseID != "" {
+					ds.infobaseID = envelope.InfobaseID
+				}
+				if envelope.ExtensionVersion != "" {
+					ds.extensionVersion = envelope.ExtensionVersion
+				}
+				if envelope.ProtocolVersion > 0 {
+					ds.protocolVersion = envelope.ProtocolVersion
+				}
 				ds.mu.Unlock()
 			}
 			return dataCallResult{

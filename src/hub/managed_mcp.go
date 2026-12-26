@@ -46,6 +46,8 @@ type managedMCPScope struct {
 	session               string
 	isToolsList           bool
 	injectDataTools       bool
+	dataPrivacyMasked     bool
+	redactToolCall        bool
 }
 
 func (a *managedAnalyzer) signSession(scope managedMCPScope, id string) string {
@@ -101,13 +103,25 @@ func (a *managedAnalyzer) proxy(target *url.URL) *httputil.ReverseProxy {
 		}
 		if response.Request != nil {
 			if scope, ok := response.Request.Context().Value(managedMCPKey{}).(managedMCPScope); ok {
-				if scope.isToolsList && scope.injectDataTools {
-					if err := injectDataToolsResponse(response); err != nil {
-						return err
+				if scope.isToolsList {
+					if scope.injectDataTools {
+						if err := injectDataToolsResponse(response, scope.dataPrivacyMasked); err != nil {
+							return err
+						}
+					}
+					if a.redactor != nil && a.redactor.active() {
+						if err := annotateCodeToolsListResponse(response); err != nil {
+							return err
+						}
 					}
 				}
 				if len(scope.evictedFolders) > 0 {
 					if err := injectEvictedFoldersResponse(response, scope.evictedFolders); err != nil {
+						return err
+					}
+				}
+				if scope.redactToolCall && a.redactor != nil && a.redactor.active() {
+					if err := a.redactor.redactMCPResponse(response); err != nil {
 						return err
 					}
 				}

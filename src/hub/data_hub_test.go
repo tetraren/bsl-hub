@@ -129,7 +129,7 @@ func TestDataHubRelayFlowAndFencing(t *testing.T) {
 			RequestID:  req.RequestID,
 			OK:         true,
 			StatusCode: 200,
-			Payload:    json.RawMessage(`{"ok":true,"returned_rows":1,"rows":[[42]]}`),
+			Payload:    json.RawMessage(`{"ok":true,"protocol_version":2,"extension_version":"0.2.0","infobase_id":"Test|File=C:/db","columns":["X"],"column_meta":[{"safe_string":false}],"returned_rows":1,"rows":[[42]]}`),
 		})
 		_ = c2.WriteText(res)
 	}()
@@ -226,15 +226,21 @@ func TestDirectSourceT1T2LateReplyAndQuarantine(t *testing.T) {
 
 func TestInjectDataToolsJSONAndSSE(t *testing.T) {
 	origJSON := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"document_symbols"}]}}`
-	patched := injectDataToolsJSON([]byte(origJSON))
+	patched := injectDataToolsJSON([]byte(origJSON), true)
 	if !strings.Contains(string(patched), dataToolList) ||
 		!strings.Contains(string(patched), dataToolInfo) ||
-		!strings.Contains(string(patched), dataToolQuery) {
-		t.Fatalf("missing injected data tools in JSON: %s", string(patched))
+		!strings.Contains(string(patched), dataToolQuery) ||
+		!strings.Contains(string(patched), "PRIVACY MODE ACTIVE") {
+		t.Fatalf("missing injected data tools or privacy hint in JSON: %s", string(patched))
+	}
+
+	patchedOff := injectDataToolsJSON([]byte(origJSON), false)
+	if strings.Contains(string(patchedOff), "PRIVACY MODE ACTIVE") {
+		t.Fatalf("unexpected privacy hint when privacyMasked=false: %s", string(patchedOff))
 	}
 
 	origSSE := "event: message\ndata: " + origJSON + "\n\n"
-	patchedSSE := injectDataToolsSSE([]byte(origSSE))
+	patchedSSE := injectDataToolsSSE([]byte(origSSE), true)
 	if !strings.Contains(string(patchedSSE), dataToolQuery) {
 		t.Fatalf("missing injected data tools in SSE: %s", string(patchedSSE))
 	}

@@ -31,17 +31,23 @@ type dataSourceInfo struct {
 	PlatformVersion   string   `json:"platform_version,omitempty"`
 	ConfigName        string   `json:"config_name,omitempty"`
 	ConfigVersion     string   `json:"config_version,omitempty"`
+	ExtensionVersion  string   `json:"extension_version,omitempty"`
+	ProtocolVersion   int      `json:"protocol_version,omitempty"`
+	PrivacyMode       string   `json:"privacy_mode,omitempty"`
+	PrivacyEnforced   bool     `json:"privacy_enforced,omitempty"`
+	MaskColumns       []string `json:"mask_columns,omitempty"`
 	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty"`
 	LastError         string   `json:"last_error,omitempty"`
 }
 
 type dataQueryInput struct {
-	DataSourceID   string         `json:"data_source_id"`
-	Text           string         `json:"text"`
-	Params         map[string]any `json:"params,omitempty"`
-	MaxRows        int            `json:"max_rows,omitempty"`
-	MaxBytes       int            `json:"max_bytes,omitempty"`
-	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
+	DataSourceID    string         `json:"data_source_id"`
+	Text            string         `json:"text"`
+	Params          map[string]any `json:"params,omitempty"`
+	MaxRows         int            `json:"max_rows,omitempty"`
+	MaxBytes        int            `json:"max_bytes,omitempty"`
+	TimeoutSeconds  int            `json:"timeout_seconds,omitempty"`
+	ProtocolVersion int            `json:"protocol_version,omitempty"`
 }
 
 type dataInfoInput struct {
@@ -87,6 +93,8 @@ type directDataSourceConfig struct {
 	Repositories   []string `json:"repositories,omitempty"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	ExpectedIBID   string   `json:"expected_infobase_id,omitempty"`
+	PrivacyMode    string   `json:"privacy_mode,omitempty"`
+	MaskColumns    []string `json:"mask_columns,omitempty"`
 }
 
 // Management API DTOs (/sync/v1/data-sources) — owner-scoped only, never exposed via MCP.
@@ -103,11 +111,16 @@ type dataSourceManageItem struct {
 	Paused            bool     `json:"paused,omitempty"`
 	Repositories      []string `json:"repositories,omitempty"`
 	TimeoutSeconds    int      `json:"timeout_seconds,omitempty"`
+	PrivacyMode       string   `json:"privacy_mode,omitempty"`
+	PrivacyEnforced   bool     `json:"privacy_enforced,omitempty"`
+	MaskColumns       []string `json:"mask_columns,omitempty"`
 	State             string   `json:"state"`
 	InfobaseID        string   `json:"infobase_id,omitempty"`
 	PlatformVersion   string   `json:"platform_version,omitempty"`
 	ConfigName        string   `json:"config_name,omitempty"`
 	ConfigVersion     string   `json:"config_version,omitempty"`
+	ExtensionVersion  string   `json:"extension_version,omitempty"`
+	ProtocolVersion   int      `json:"protocol_version,omitempty"`
 	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty"`
 	LastError         string   `json:"last_error,omitempty"`
 }
@@ -122,6 +135,8 @@ type directSourcePutRequest struct {
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	Paused         bool     `json:"paused,omitempty"`
 	Reset          bool     `json:"reset,omitempty"`
+	PrivacyMode    string   `json:"privacy_mode,omitempty"`
+	MaskColumns    []string `json:"mask_columns,omitempty"`
 }
 
 type directSourceTestRequest struct {

@@ -25,17 +25,23 @@ func isDataToolName(name string) bool {
 	return name == dataToolList || name == dataToolInfo || name == dataToolQuery
 }
 
-func dataToolDefinitions() []map[string]any {
+func dataToolDefinitions(privacyMasked bool) []map[string]any {
 	readOnly := map[string]any{
 		"readOnlyHint":    true,
 		"destructiveHint": false,
 		"idempotentHint":  true,
 		"openWorldHint":   false,
 	}
+	queryDesc := "Execute a read-only 1C query language SELECT (supports temp tables with ПОМЕСТИТЬ and packages returning the last SELECT; no writes or transactions) against a registered live 1C infobase."
+	textParamDesc := "1C query language text. Use ПРЕДСТАВЛЕНИЕ(Field) explicitly when human-readable presentations of refs are needed."
+	if privacyMasked {
+		queryDesc += " PRIVACY MODE ACTIVE: business string fields (names, PII, comments, all string fields of information registers) are deterministically obfuscated as «str:xxxxxxxx» tokens; refs ({type, uuid}), numbers, booleans, dates, enums, UUIDs, standard object Код/Номер/ВерсияДанных/Артикул, and Наименование of code-less helper catalogs (ДлинаКода=0) remain intact. Do not filter WHERE clauses by «str:...» tokens—filter by ref params ({type:'ref', ref_type, uuid}) instead."
+		textParamDesc = "1C query language text. Note: when privacy_mode='masked', business string columns (including ПРЕДСТАВЛЕНИЕ(...)) are returned as deterministic «str:xxxxxxxx» tokens; prefer selecting refs, numbers, enums, dates, and standard Код/Номер/ВерсияДанных/Артикул."
+	}
 	return []map[string]any{
 		{
 			"name":        dataToolList,
-			"description": "List registered live 1C infobase data sources (data_source_id, linked repositories, transport, current state).",
+			"description": "List registered live 1C infobase data sources (data_source_id, linked repositories, transport, privacy_mode, current state).",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -44,7 +50,7 @@ func dataToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        dataToolInfo,
-			"description": "Ping a live 1C infobase data source via BSLDataMCP to get platform version, configuration name/version, infobase_id, active extensions, and lock mode.",
+			"description": "Ping a live 1C infobase data source via BSLDataMCP to get platform version, configuration name/version, extension_version, active extensions, lock mode, and privacy status.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -59,7 +65,7 @@ func dataToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        dataToolQuery,
-			"description": "Execute a read-only 1C query language SELECT (supports temp tables with ПОМЕСТИТЬ and packages returning the last SELECT; no writes or transactions) against a registered live 1C infobase.",
+			"description": queryDesc,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -69,7 +75,7 @@ func dataToolDefinitions() []map[string]any {
 					},
 					"text": map[string]any{
 						"type":        "string",
-						"description": "1C query language text. Use ПРЕДСТАВЛЕНИЕ(Field) explicitly when human-readable presentations of refs are needed.",
+						"description": textParamDesc,
 					},
 					"params": map[string]any{
 						"type":        "object",
@@ -114,7 +120,7 @@ func (d *dataHub) handleMCPToolCall(w http.ResponseWriter, r *http.Request, owne
 	case dataToolList:
 		resultObj = map[string]any{
 			"ok":      true,
-			"sources": d.listSources(owner),
+			"sources": d.listSourcesForMCP(owner),
 		}
 	case dataToolInfo:
 		var in dataInfoInput
@@ -188,7 +194,7 @@ func flattenDataCallResult(res dataCallResult) any {
 }
 
 // injectDataToolsResponse appends bsl_data_* tool schemas to an upstream tools/list response.
-func injectDataToolsResponse(resp *http.Response) error {
+func injectDataToolsResponse(resp *http.Response, privacyMasked bool) error {
 	if resp == nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
 		return nil
 	}
@@ -204,9 +210,9 @@ func injectDataToolsResponse(resp *http.Response) error {
 
 	var updated []byte
 	if strings.Contains(ct, "text/event-stream") {
-		updated = injectDataToolsSSE(raw)
+		updated = injectDataToolsSSE(raw, privacyMasked)
 	} else {
-		updated = injectDataToolsJSON(raw)
+		updated = injectDataToolsJSON(raw, privacyMasked)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(updated))
 	resp.ContentLength = int64(len(updated))
@@ -214,7 +220,7 @@ func injectDataToolsResponse(resp *http.Response) error {
 	return nil
 }
 
-func injectDataToolsJSON(raw []byte) []byte {
+func injectDataToolsJSON(raw []byte, privacyMasked bool) []byte {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return raw
@@ -235,7 +241,7 @@ func injectDataToolsJSON(raw []byte) []byte {
 			}
 		}
 	}
-	for _, def := range dataToolDefinitions() {
+	for _, def := range dataToolDefinitions(privacyMasked) {
 		if name, _ := def["name"].(string); !existing[name] {
 			tools = append(tools, def)
 		}
@@ -248,7 +254,7 @@ func injectDataToolsJSON(raw []byte) []byte {
 	return out
 }
 
-func injectDataToolsSSE(raw []byte) []byte {
+func injectDataToolsSSE(raw []byte, privacyMasked bool) []byte {
 	var out bytes.Buffer
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), 4<<20)
@@ -257,7 +263,7 @@ func injectDataToolsSSE(raw []byte) []byte {
 		if strings.HasPrefix(line, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if strings.HasPrefix(payload, "{") {
-				patched := injectDataToolsJSON([]byte(payload))
+				patched := injectDataToolsJSON([]byte(payload), privacyMasked)
 				out.WriteString("data: ")
 				out.Write(patched)
 				out.WriteByte('\n')

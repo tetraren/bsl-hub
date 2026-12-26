@@ -39,9 +39,12 @@ func (h *localHub) mcp(proxy http.Handler) http.HandlerFunc {
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			if envelope.Method == "tools/list" && h.dataHub != nil {
+			if envelope.Method == "tools/list" {
 				scope.isToolsList = true
-				scope.injectDataTools = true
+				if h.dataHub != nil {
+					scope.injectDataTools = true
+					scope.dataPrivacyMasked = h.dataHub.hasMaskedSources(localOwner)
+				}
 			}
 			if envelope.Method == "tools/call" {
 				if h.dataHub != nil && h.dataHub.handleMCPToolCall(w, r, localOwner, body) {
@@ -50,6 +53,7 @@ func (h *localHub) mcp(proxy http.Handler) http.HandlerFunc {
 				if !h.scopeTool(w, envelope, &scope) {
 					return
 				}
+				scope.redactToolCall = shouldRedactMCPToolCall(envelope.Params.Name)
 			}
 		}
 		proxy.ServeHTTP(w, withManagedScope(r, scope))

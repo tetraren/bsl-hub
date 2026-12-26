@@ -165,13 +165,19 @@ func analyzerProfileHandler(
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			var envelope mcpEnvelope
 			decodeErr := json.Unmarshal(body, &envelope)
-			if decodeErr == nil && syncAPI != nil && syncAPI.data != nil {
+			if decodeErr == nil {
 				if envelope.Method == "tools/list" {
 					scope.isToolsList = true
-					scope.injectDataTools = true
+					if syncAPI != nil && syncAPI.data != nil {
+						scope.injectDataTools = true
+						scope.dataPrivacyMasked = syncAPI.data.hasMaskedSources(user.subject)
+					}
 				}
-				if envelope.Method == "tools/call" && syncAPI.data.handleMCPToolCall(w, r, user.subject, body) {
-					return
+				if envelope.Method == "tools/call" {
+					if syncAPI != nil && syncAPI.data != nil && syncAPI.data.handleMCPToolCall(w, r, user.subject, body) {
+						return
+					}
+					scope.redactToolCall = shouldRedactMCPToolCall(envelope.Params.Name)
 				}
 			}
 			if managed {

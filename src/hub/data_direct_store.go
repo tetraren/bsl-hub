@@ -374,6 +374,8 @@ type storedDirectRecord struct {
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	Paused         bool     `json:"paused,omitempty"`
 	ExpectedIBID   string   `json:"expected_infobase_id,omitempty"`
+	PrivacyMode    string   `json:"privacy_mode,omitempty"`
+	MaskColumns    []string `json:"mask_columns,omitempty"`
 }
 
 type storedDirectFile struct {

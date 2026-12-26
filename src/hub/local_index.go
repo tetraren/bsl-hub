@@ -45,6 +45,10 @@ func openLocalHub(dataPath string, control *managedAnalyzer) (*localHub, error) 
 		verifyOnStart = false
 	}
 	dh := newDataHub()
+	if err := dh.initPrivacyFromEnv(dataPath); err != nil {
+		state.Close()
+		return nil, err
+	}
 	if err := dh.loadDirectFromEnv(); err != nil {
 		state.Close()
 		return nil, err

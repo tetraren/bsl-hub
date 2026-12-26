@@ -38,6 +38,7 @@ type managedAnalyzer struct {
 	client        *http.Client
 	generation    atomic.Pointer[string]
 	exclusiveRoot bool
+	redactor      *codeRedactor
 }
 
 type analyzerCapabilities struct {
@@ -94,7 +95,11 @@ func configureManagedAnalyzer(endpoint string, client *http.Client) (*managedAna
 	if exclusiveRoot != "" && exclusiveRoot != "1" {
 		return nil, errors.New("BSL_HUB_EXCLUSIVE_SYNC_ROOT must be empty or 1")
 	}
-	return &managedAnalyzer{base: address, token: token, client: &configured, exclusiveRoot: exclusiveRoot == "1"}, nil
+	redactor, err := loadCodeRedactorFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return &managedAnalyzer{base: address, token: token, client: &configured, exclusiveRoot: exclusiveRoot == "1", redactor: redactor}, nil
 }
 
 type analyzerReadTransport struct {
